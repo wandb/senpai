@@ -17,7 +17,7 @@ PROGRAMME = """
 query($owner: String!, $name: String!, $base: String!, $label: String!) {
   repository(owner: $owner, name: $name) {
     experiments: pullRequests(states: OPEN, baseRefName: $base, first: 50) {
-      nodes { ITEM }
+      nodes { headRefName ITEM }
     }
     issues(states: OPEN, labels: [$label], first: 50) {
       nodes { ITEM }

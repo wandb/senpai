@@ -1,7 +1,8 @@
-"""Live tests of the advisor tools against a real GitHub repository."""
+"""Live tests of the tools against a real GitHub repository."""
 
 import base64
 import json
+import os
 import re
 import subprocess
 import uuid
@@ -137,6 +138,70 @@ def test_comment_is_marked_with_its_author(cfg: Config):
     ]
 
 
+def checkout_experiment(cfg: Config) -> dict:
+    """Assign Alice an experiment and clone its branch as the student."""
+    pr = assign()
+    cfg.role, cfg.student_name = "student", "alice"
+    cfg.workdir /= "checkout"
+    subprocess.run(
+        [
+            "gh", "repo", "clone", cfg.target_repo, cfg.workdir, "--",
+            "--depth=1", "--branch", pr["head"]["ref"],
+        ],
+        check=True,
+    )
+    return pr
+
+
+def test_submit_checks_preconditions_and_moves_to_review(cfg: Config):
+    pr = checkout_experiment(cfg)
+    tools.run_training("sleep 60", 5)
+    try:
+        with pytest.raises(ToolError, match="still running"):
+            tools.submit_result([], "Done.")
+    finally:
+        tools.stop_training()
+
+    dirty = cfg.workdir / "uncommitted.txt"
+    dirty.write_text("Notes")
+    with pytest.raises(ToolError, match="dirty"):
+        tools.submit_result([], "Done.")
+    dirty.unlink()
+
+    tools.submit_result([], "The model did not fit in memory.")
+    assert sorted(github.label_names(pull(pr["number"]))) == ["status:review", "student:alice"]
+    with pytest.raises(ToolError, match="not at status:wip"):
+        tools.submit_result([], "Again.")
+    [result] = comments(pr["number"])
+    assert github.split_comment(result)[:2] == ("student:alice", "result")
+    assert pr["head"]["sha"] in result and "The model did not fit in memory." in result
+
+
+@pytest.mark.skipif(
+    not os.getenv("SENPAI_TEST_WANDB_RUN"),
+    reason="Set SENPAI_TEST_WANDB_RUN to entity/project/run_id with numeric metrics",
+)
+def test_submit_reads_a_live_wandb_run(cfg: Config):
+    import wandb
+
+    pr = checkout_experiment(cfg)
+    path = os.environ["SENPAI_TEST_WANDB_RUN"]
+    cfg.wandb_entity, cfg.wandb_project, run_id = path.split("/")
+    run = wandb.Api().run(path)
+    with pytest.raises(ToolError, match="Could not read W&B"):
+        tools.submit_result([uuid.uuid4().hex], "Missing run.")
+    tools.submit_result([run_id], "Wider is better.")
+    [body] = comments(pr["number"])
+    assert run_id in body and run.url in body and run.state in body
+    metrics = [
+        f"  - {key}: {value}"
+        for key, value in sorted(run.summary.items())
+        if not key.startswith("_") and type(value) in (int, float)
+    ]
+    assert metrics and [line for line in body.splitlines() if line.startswith("  - ")] == metrics
+    assert "status:review" in github.label_names(pull(pr["number"]))
+
+
 def test_pi_connects_the_tools_of_each_role(cfg: Config):
     def served() -> list[str]:
         command = [PI, "mcp", "list", "--json"]
@@ -148,7 +213,7 @@ def test_pi_connects_the_tools_of_each_role(cfg: Config):
 
     advisor_tools = served()
     cfg.role, cfg.student_name = "student", "alice"
-    assert served() == ["comment"]
+    assert sorted(served()) == ["comment", "run_training", "stop_training", "submit_result"]
     assert sorted(advisor_tools) == [
         "assign_experiment",
         "close_experiment",

@@ -1,13 +1,24 @@
 """Tests of the events: plain ones on hand-made data, then one on a live programme."""
 
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from senpai import github, tools
-from senpai.config import Config
-from senpai.events import Event, advisor_events, load_cursor, poll, record
+import pytest
 
+from senpai import github, tools, training
+from senpai.config import Config
+from senpai.events import (
+    Event,
+    advisor_events,
+    load_cursor,
+    poll,
+    record,
+    student_events,
+)
+
+WIP = ["student:alice", "status:wip"]
 REVIEW = ["student:alice", "status:review"]
 RESULT = "<!-- senpai student:alice result -->\nval_loss 0.12"
 
@@ -22,6 +33,19 @@ def advisor(tmp_path: Path) -> Config:
         students=["alice", "bob"],
         state_dir=tmp_path,
     )
+
+
+@pytest.fixture
+def student(tmp_path: Path):
+    cfg = replace(
+        advisor(tmp_path),
+        role="student",
+        student_name="alice",
+        workdir=tmp_path,
+        stall_minutes=1,
+    )
+    yield cfg
+    training.stop(cfg)
 
 
 def item(number: int, labels: list[str], *comments: str, body: str = "") -> dict:
@@ -108,6 +132,39 @@ def test_an_issue_is_a_human_message_unless_it_names_a_student(tmp_path: Path):
     assert all(event.human for event in events)
     assert events[0].text == 'A human opened issue #7 "Wider":\n\nTry weight decay.'
     assert events[1].text == 'A human commented on issue #7 "Wider":\n\nAnd dropout.'
+
+
+def test_student_events_cover_assignment_review_human_and_restart(student: Config):
+    review = "<!-- senpai advisor review -->\nTry 64 units."
+    pr = item(1, WIP, review, "Try weight decay.", body="Use 32.")
+    pr["headRefName"] = "alice/programme/wider"
+    issues = [
+        item(7, ["senpai:programme"], "For advisor."),
+        item(8, ["senpai:programme", "student:bob"], "For bob."),
+        item(9, ["senpai:programme", "student:alice"], body="Stop your run."),
+    ]
+    programme = {"experiments": [pr], "issues": issues}
+    events = student_events(student, programme, {}, now=0)
+    assert [(e.key, e.human) for e in events] == [
+        ("assigned:1", False),
+        ("comment:100", False),
+        ("comment:101", True),
+        ("issue:9", True),
+    ]
+    assert "alice/programme/wider" in events[0].text and "Use 32." in events[0].text
+    cursor = {e.key: 1.0 for e in events}
+    [restarted] = poll(student, cursor, snapshot=programme, restarted="restarted:boot1")
+    assert restarted.key == "restarted:boot1:1"
+    pr["labels"] = REVIEW
+    assert poll(student, cursor, snapshot=programme, restarted="restarted:boot1") == []
+
+
+def test_student_events_include_training_exit(student: Config):
+    meta = training.start(student, "exit 7", 5)
+    os.waitpid(meta["pid"], 0)
+    assert student_events(student, {"experiments": [], "issues": []}, {}, now=0) == []
+    [event] = student_events(student, {"experiments": [item(1, WIP)], "issues": []}, {"assigned:1": 1}, now=0)
+    assert event.key == f"job:{meta['id']}:exit" and "exit code 7" in event.text
 
 
 def test_the_cursor_is_read_back_from_its_file(tmp_path: Path):

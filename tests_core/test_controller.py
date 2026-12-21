@@ -1,4 +1,4 @@
-"""Live tests of the controller: a real repository, a real pi and a real model."""
+"""Offline student controller tests and live tests with a real repository and model."""
 
 import json
 import subprocess
@@ -11,11 +11,100 @@ from pathlib import Path
 import pytest
 import yaml
 
-from senpai import github
+from senpai import github, training
 from senpai.config import Config
-from senpai.controller import checkout, deliver, run
-from senpai.events import load_cursor, poll
+from senpai.controller import (
+    checkout,
+    deliver,
+    follow_up,
+    git,
+    git_output,
+    run,
+    session_scope,
+    sync_student,
+)
+from senpai.events import load_cursor, poll, record
 from senpai.pi import PACKAGE, write_system_prompt
+
+
+@pytest.fixture
+def student(tmp_path: Path):
+    cfg = Config(
+        role="student",
+        student_name="alice",
+        target_repo="owner/name",
+        advisor_branch="programme",
+        wandb_entity="example",
+        wandb_project="toy",
+        workdir=tmp_path / "target",
+        state_dir=tmp_path / "state",
+    )
+    cfg.workdir.mkdir()
+    cfg.state_dir.mkdir()
+    yield cfg
+    training.stop(cfg)
+
+
+def assignment(number: int) -> dict:
+    pr = {
+        "number": number,
+        "title": "Wider",
+        "body": "Try more units.",
+        "headRefName": f"alice/{number}",
+        "labels": ["student:alice", "status:wip"],
+        "comments": [],
+    }
+    return {"experiments": [pr], "issues": []}
+
+
+def init_repo(cfg: Config) -> None:
+    git(cfg, "init", "--bare", "../origin.git")
+    git(cfg, "init", "-b", cfg.advisor_branch)
+    git(cfg, "config", "user.name", "Alice")
+    git(cfg, "config", "user.email", "alice@example.com")
+    git(cfg, "config", "commit.gpgsign", "false")
+    git(cfg, "commit", "--allow-empty", "-m", "Base")
+    git(cfg, "remote", "add", "origin", "../origin.git")
+    git(
+        cfg, "push", "origin", cfg.advisor_branch,
+        "HEAD:refs/heads/alice/1", "HEAD:refs/heads/alice/2",
+    )
+
+
+def test_student_sync_and_restart_manage_branch_and_job(student: Config):
+    init_repo(student)
+    assert session_scope(student, assignment(1)) == "alice/pr-1"
+    assert session_scope(student, {"experiments": []}) == "alice"
+
+    sync_student(student, assignment(1))
+    assert git_output(student, "branch", "--show-current") == "alice/1"
+    (student.workdir / "train.py").write_text("epochs = 10\n")
+    job = training.start(student, "sleep 60", 5)
+
+    checkout(student)
+    sync_student(student, assignment(1))
+    assert git_output(student, "branch", "--show-current") == "alice/1"
+    assert training.running(student)
+
+    sync_student(student, {"experiments": []})
+    assert not training.alive(job["pid"])
+    assert git_output(student, "branch", "--show-current") == "programme"
+
+
+def test_student_follow_ups_stop_after_two_per_revision(student: Config):
+    snapshot = assignment(1)
+    [pr] = snapshot["experiments"]
+    cursor = {}
+    for attempt in (1, 2):
+        event = follow_up(student, snapshot, cursor)
+        assert event.key == f"followup:1:0:{attempt}"
+        record(student, cursor, [event])
+    assert follow_up(student, snapshot, cursor) is None
+
+    pr["comments"].append({"databaseId": 12, "body": "<!-- senpai advisor review -->\nRetry."})
+    assert follow_up(student, snapshot, cursor).key == "followup:1:12:1"
+    training.start(student, "sleep 60", 5)
+    assert follow_up(student, snapshot, cursor) is None
 
 
 def notes(cfg: Config, number: int) -> list[str]:

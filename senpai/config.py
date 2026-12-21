@@ -35,6 +35,7 @@ class Config:
     nudge_minutes: float = 30  # how often the advisor hears about an idle student
     turn_deadline_minutes: float = 120  # a turn is aborted after this long
     silence_minutes: float = 20  # a turn is aborted when pi emits nothing for this long
+    stall_minutes: float = 20  # a training job is reported stalled after this long with no log growth
     max_training_minutes: float = 240  # a training run is killed after this long
 
     def __post_init__(self):

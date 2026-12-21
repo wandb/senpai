@@ -1,4 +1,4 @@
-"""Turn the state of GitHub into events for an agent, and remember what was delivered.
+"""Turn GitHub and training state into events and remember what was delivered.
 
 The cursor is a dict from an event's key to the time it was delivered. It is kept
 in `<state_dir>/cursor.json`. Without the file every event is delivered again.
@@ -8,7 +8,7 @@ import json
 import time
 from dataclasses import dataclass
 
-from senpai import github
+from senpai import github, training
 from senpai.config import Config
 
 
@@ -21,9 +21,24 @@ class Event:
 
 def student_of(item: dict) -> str:
     """The student named by an item's `student:` label. Blank when there is none."""
-    prefix = "student:"
-    names = [name for name in item["labels"] if name.startswith(prefix)]
-    return names[0].removeprefix(prefix) if names else ""
+    for label in item["labels"]:
+        if label.startswith("student:"):
+            return label.removeprefix("student:")
+    return ""
+
+
+def student_experiment(cfg: Config, programme: dict) -> dict | None:
+    for pr in programme["experiments"]:
+        if student_of(pr) == cfg.student_name:
+            return pr
+    return None
+
+
+def latest_comment(item: dict, kind: str) -> dict | None:
+    for comment in reversed(item["comments"]):
+        if github.split_comment(comment["body"])[1] == kind:
+            return comment
+    return None
 
 
 def human_comments(item: dict, where: str) -> list[Event]:
@@ -33,6 +48,18 @@ def human_comments(item: dict, where: str) -> list[Event]:
         if not author:
             text = f"A human commented on {where}:\n\n{text}"
             events.append(Event(f"comment:{comment['databaseId']}", text, human=True))
+    return events
+
+
+def human_issues(issues: list[dict], student: str = "") -> list[Event]:
+    events = []
+    for issue in issues:
+        if student_of(issue) != student:
+            continue
+        where = f'issue #{issue["number"]} "{issue["title"]}"'
+        text = f"A human opened {where}:\n\n{issue['body']}"
+        events.append(Event(f"issue:{issue['number']}", text, human=True))
+        events += human_comments(issue, where)
     return events
 
 
@@ -56,32 +83,58 @@ def advisor_events(
     events = []
     for pr in programme["experiments"]:
         where = f'pull request #{pr["number"]} "{pr["title"]}" of {student_of(pr)}'
-        results = [
-            comment
-            for comment in pr["comments"]
-            if github.split_comment(comment["body"])[1] == "result"
-        ]
-        if results and "status:review" in pr["labels"]:
-            text = github.split_comment(results[-1]["body"])[2]
+        if "status:review" in pr["labels"] and (result := latest_comment(pr, "result")):
+            text = github.split_comment(result["body"])[2]
             text = f"Results are ready for review on {where}:\n\n{text}"
-            events.append(Event(f"comment:{results[-1]['databaseId']}", text))
+            events.append(Event(f"comment:{result['databaseId']}", text))
         events += human_comments(pr, where)
-    for issue in programme["issues"]:
-        if student_of(issue):
-            continue  # addressed to that student
-        where = f'issue #{issue["number"]} "{issue["title"]}"'
-        text = f"A human opened {where}:\n\n{issue['body']}"
-        events.append(Event(f"issue:{issue['number']}", text, human=True))
-        events += human_comments(issue, where)
+    events += human_issues(programme["issues"])
     return idle + [event for event in events if event.key not in cursor]
 
 
-ROLE_EVENTS = {"advisor": advisor_events}
+def student_events(
+    cfg: Config, programme: dict, cursor: dict, now: float, restarted: str = ""
+) -> list[Event]:
+    pr = student_experiment(cfg, programme)
+    wip = pr is not None and "status:wip" in pr["labels"]
+    events = []
+    if pr is not None:
+        where = f'pull request #{pr["number"]} "{pr["title"]}"'
+        if wip:
+            branch = pr.get("headRefName", "")
+            text = f"You were assigned {where}.\nBranch: {branch}\n\n{pr['body']}"
+            events.append(Event(f"assigned:{pr['number']}", text))
+            if review := latest_comment(pr, "review"):
+                text = github.split_comment(review["body"])[2]
+                text = f"Changes were requested on {where}:\n\n{text}"
+                events.append(Event(f"comment:{review['databaseId']}", text))
+        if job := training.check(cfg, now):
+            events.append(Event(*job))
+        events += human_comments(pr, where)
+    events += human_issues(programme["issues"], cfg.student_name)
+    due = [event for event in events if event.key not in cursor]
+    if due or not restarted or not wip:
+        return due
+
+    key = f"{restarted}:{pr['number']}"
+    if key in cursor or training.running(cfg):
+        return []
+    text = (
+        f"The controller restarted while {where} is still status:wip "
+        "with no training job running. Inspect the checkout and continue."
+    )
+    return [Event(key, text)]
 
 
-def poll(cfg: Config, cursor: dict) -> list[Event]:
-    """Read GitHub and return the events this agent is due."""
-    return ROLE_EVENTS[cfg.role](cfg, github.programme(cfg), cursor, time.time())
+def poll(
+    cfg: Config, cursor: dict, *, snapshot: dict | None = None, restarted: str = ""
+) -> list[Event]:
+    """Return the events this agent is due, reusing a GitHub snapshot if supplied."""
+    programme = github.programme(cfg) if snapshot is None else snapshot
+    now = time.time()
+    if cfg.role == "student":
+        return student_events(cfg, programme, cursor, now, restarted)
+    return advisor_events(cfg, programme, cursor, now)
 
 
 def load_cursor(cfg: Config) -> dict[str, float]:
