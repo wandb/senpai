@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "senpai": {
+      "command": "sh",
+      "args": ["-c", "PYTHONPATH=\"$SENPAI_ROOT\" exec \"$SENPAI_PYTHON\" -m senpai.tools"],
+      "exposure": "direct"
+    }
+  }
+}

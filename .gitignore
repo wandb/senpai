@@ -56,3 +56,13 @@ student_logs/
 
 # Problem packages (brought by the user — cloned in at pod startup)
 target/*
+
+# Node packages for the pi coding agent
+node_modules/
+
+# Files pi writes into its config directory
+senpai/pi/auth.json
+senpai/pi/models-store.json
+
+# Local controller state
+/state/
