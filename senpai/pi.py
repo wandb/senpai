@@ -26,7 +26,7 @@ console = Console()
 @dataclass
 class Turn:
     text: str  # the agent's last message
-    aborted: str  # why the controller stopped the turn; blank when the agent ended it
+    failed: str  # why the turn failed; blank when the agent ended it
     steered: int = 0  # how many steered messages reached the agent
 
 
@@ -88,9 +88,11 @@ def send(pi: subprocess.Popen, **command) -> None:
 
 
 def read_records(pi: subprocess.Popen, records: queue.Queue) -> None:
-    for line in pi.stdout:
-        records.put(json.loads(line))
-    records.put(None)
+    try:
+        for line in pi.stdout:
+            records.put(json.loads(line))
+    finally:  # also when a kill cuts the last record short
+        records.put(None)
 
 
 def show(record: dict) -> None:
@@ -110,7 +112,7 @@ def run_turn(
     prompt: str,
     new_messages: Callable[[], list[str]] = list,
 ) -> Turn:
-    """Send one prompt to a session. Return when the agent settles or is aborted.
+    """Send one prompt to a session. Return when the agent settles or the turn fails.
 
     `new_messages` is called every `poll_seconds`. Its messages are steered into
     the running turn, in order. One sent as the turn ends may not reach the agent.
@@ -121,25 +123,26 @@ def run_turn(
     threading.Thread(target=read_records, args=(pi, records), daemon=True).start()
     send(pi, type="prompt", message=prompt)
     started = heard = polled = time.monotonic()
-    aborted = ""
-    kill_at = float("inf")
+    failed = ""
+    kill_at = None
     queued = steered = 0
+    answer = {"content": [], "stopReason": "error", "errorMessage": "no answer"}
     while True:
         now = time.monotonic()
-        if not aborted:
+        if not failed:
             if now - started > cfg.turn_deadline_minutes * 60:
-                aborted = f"the turn passed {cfg.turn_deadline_minutes:g} minutes"
+                failed = f"the turn passed {cfg.turn_deadline_minutes:g} minutes"
             elif now - heard > cfg.silence_minutes * 60:
-                aborted = f"pi was silent for {cfg.silence_minutes:g} minutes"
-            if aborted:
-                console.print(f"[red]aborting: {aborted}")
-                send(pi, type="abort")
-                kill_at = now + ABORT_GRACE_SECONDS
+                failed = f"pi was silent for {cfg.silence_minutes:g} minutes"
             elif now - polled > cfg.poll_seconds:
                 polled = now
                 for message in new_messages():
                     send(pi, type="steer", message=message)
-        if now > kill_at:
+        if failed and kill_at is None:
+            console.print(f"[red]aborting: {escape(failed)}")
+            send(pi, type="abort")
+            kill_at = now + ABORT_GRACE_SECONDS
+        if failed and now > kill_at:
             pi.kill()
         try:
             record = records.get(timeout=1)
@@ -147,26 +150,29 @@ def run_turn(
             continue
         if record is None:
             code = pi.wait()
-            if not aborted:
+            if not failed:
                 raise RuntimeError(f"pi exited with code {code} during a turn")
-            return Turn(text="", aborted=aborted)
-        if record["type"] == "response" and not record["success"]:
-            raise RuntimeError(f"pi refused {record['command']}: {record['error']}")
-        if record["type"] == "agent_settled":
-            break
-        if record["type"] == "queue_update":
-            # a message that leaves pi's steering queue has reached the agent
-            steered += max(0, queued - len(record["steering"]))
-            queued = len(record["steering"])
+            return Turn(text="", failed=failed)
+        match record["type"]:
+            case "agent_settled":
+                break
+            case "response" if not record["success"]:
+                raise RuntimeError(f"pi refused {record['command']}: {record['error']}")
+            case "message_end" if record["message"]["role"] == "assistant":
+                answer = record["message"]
+            case "queue_update":
+                # a message that leaves pi's steering queue has reached the agent
+                steered += max(0, queued - len(record["steering"]))
+                queued = len(record["steering"])
+            case "extension_ui_request" if record.get("message", "").startswith("MCP"):
+                # pi goes on without the Senpai tools when their server is not up
+                failed = record["message"]
         heard = now
         show(record)
-    send(pi, type="get_last_assistant_text")
-    reply = records.get(timeout=60)
-    while reply.get("command") != "get_last_assistant_text":
-        reply = records.get(timeout=60)
     pi.stdin.close()
     pi.wait()
-    # pi omits the key when the turn has no assistant text
-    text = reply["data"].get("text") or ""
-    console.print(Panel(escape(text), title="aborted" if aborted else "settled"))
-    return Turn(text=text, aborted=aborted, steered=steered)
+    if not failed and answer["stopReason"] == "error":
+        failed = answer["errorMessage"]
+    text = "".join(part["text"] for part in answer["content"] if part["type"] == "text")
+    console.print(Panel(escape(text), title=escape(failed) or "settled"))
+    return Turn(text=text, failed=failed, steered=steered)

@@ -35,14 +35,16 @@ def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
         state_dir=tmp_path / "state",
         advisor_model="google/gemini-3.1-flash-lite",
     )
-    main = github.api(cfg, "GET", "git/ref/heads/main")["object"]["sha"]
-    ref = f"refs/heads/{cfg.advisor_branch}"
-    github.api(cfg, "POST", "git/refs", ref=ref, sha=main)
+    github.create_advisor_branch(cfg)
     monkeypatch.setattr(tools, "cfg", cfg, raising=False)
     yield cfg
-    for pr in github.open_experiments(cfg):
-        github.delete_branch(cfg, pr["head"]["ref"])
-    github.delete_branch(cfg, cfg.advisor_branch)
+    for start in (
+        cfg.advisor_branch,
+        f"alice/{cfg.advisor_branch}",
+        f"bob/{cfg.advisor_branch}",
+    ):
+        for branch in github.api(cfg, "GET", f"git/matching-refs/heads/{start}"):
+            github.api(cfg, "DELETE", f"git/{branch['ref']}")
 
 
 @pytest.fixture

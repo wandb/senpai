@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,22 +14,14 @@ import yaml
 
 from senpai import github, training
 from senpai.config import Config
-from senpai.controller import (
-    checkout,
-    deliver,
-    follow_up,
-    git,
-    git_output,
-    run,
-    session_scope,
-    sync_student,
-)
-from senpai.events import load_cursor, poll, record
+from senpai.controller import checkout, deliver, git, run, session_id, sync_student
+from senpai.events import load_cursor, poll
 from senpai.pi import PACKAGE, write_system_prompt
 
 
 @pytest.fixture
 def student(tmp_path: Path):
+    """A student whose clone comes from a local remote with two experiments."""
     cfg = Config(
         role="student",
         student_name="alice",
@@ -40,24 +33,6 @@ def student(tmp_path: Path):
         state_dir=tmp_path / "state",
     )
     cfg.workdir.mkdir()
-    cfg.state_dir.mkdir()
-    yield cfg
-    training.stop(cfg)
-
-
-def assignment(number: int) -> dict:
-    pr = {
-        "number": number,
-        "title": "Wider",
-        "body": "Try more units.",
-        "headRefName": f"alice/{number}",
-        "labels": ["student:alice", "status:wip"],
-        "comments": [],
-    }
-    return {"experiments": [pr], "issues": []}
-
-
-def init_repo(cfg: Config) -> None:
     git(cfg, "init", "--bare", "../origin.git")
     git(cfg, "init", "-b", cfg.advisor_branch)
     git(cfg, "config", "user.name", "Alice")
@@ -65,69 +40,101 @@ def init_repo(cfg: Config) -> None:
     git(cfg, "config", "commit.gpgsign", "false")
     git(cfg, "commit", "--allow-empty", "-m", "Base")
     git(cfg, "remote", "add", "origin", "../origin.git")
+    git(cfg, "push", "origin", "HEAD:refs/heads/alice/1", "HEAD:refs/heads/alice/2")
+    yield cfg
+    if job := training.running(cfg):
+        training.stop(job, training.STOPPED)
+
+
+def experiment(number: int) -> dict:
+    return {"number": number, "headRefName": f"alice/{number}"}
+
+
+def test_a_student_keeps_its_checkout_and_job_within_an_experiment(student: Config):
+    sync_student(student, experiment(1))
+    assert git(student, "branch", "--show-current") == "alice/1"
+    notes = student.workdir / "notes.txt"
+    notes.write_text("Not committed.")
+    training.start(student, 1, "sleep 60", 5)
+    git(student, "checkout", "--detach")
+
+    checkout(student)  # a restart
+    sync_student(student, experiment(1))
+
+    assert git(student, "branch", "--show-current") == ""
+    assert notes.exists() and training.running(student)
+
+
+def test_a_new_experiment_starts_clean_and_stops_the_old_job(student: Config):
+    sync_student(student, experiment(1))
+    (student.workdir / "notes.txt").write_text("Not committed.")
     git(
-        cfg, "push", "origin", cfg.advisor_branch,
-        "HEAD:refs/heads/alice/1", "HEAD:refs/heads/alice/2",
+        student,
+        "branch",
+        "alice/2",
+        git(student, "commit-tree", "HEAD^{tree}", "-m", "Old"),
     )
+    training.start(student, 1, "sleep 60", 5)
+
+    sync_student(student, experiment(2))
+
+    assert git(student, "branch", "--show-current") == "alice/2"
+    assert git(student, "log", "-1", "--format=%s") == "Base"
+    assert git(student, "status", "--porcelain") == ""
+    assert not training.running(student)
 
 
-def test_student_sync_and_restart_manage_branch_and_job(student: Config):
-    init_repo(student)
-    assert session_scope(student, assignment(1)) == "alice/pr-1"
-    assert session_scope(student, {"experiments": []}) == "alice"
-
-    sync_student(student, assignment(1))
-    assert git_output(student, "branch", "--show-current") == "alice/1"
-    (student.workdir / "train.py").write_text("epochs = 10\n")
-    job = training.start(student, "sleep 60", 5)
-
-    checkout(student)
-    sync_student(student, assignment(1))
-    assert git_output(student, "branch", "--show-current") == "alice/1"
-    assert training.running(student)
-
-    sync_student(student, {"experiments": []})
-    assert not training.alive(job["pid"])
-    assert git_output(student, "branch", "--show-current") == "programme"
+def test_a_closed_experiment_stops_its_job(student: Config):
+    sync_student(student, experiment(1))
+    training.start(student, 1, "sleep 60", 5)
+    sync_student(student, None)
+    assert not training.running(student)
 
 
-def test_student_follow_ups_stop_after_two_per_revision(student: Config):
-    snapshot = assignment(1)
-    [pr] = snapshot["experiments"]
-    cursor = {}
-    for attempt in (1, 2):
-        event = follow_up(student, snapshot, cursor)
-        assert event.key == f"followup:1:0:{attempt}"
-        record(student, cursor, [event])
-    assert follow_up(student, snapshot, cursor) is None
+def test_a_student_has_one_session_per_experiment(student: Config):
+    sessions = [session_id(student, pr) for pr in (None, experiment(1), experiment(2))]
+    assert len(set(sessions)) == 3
+    assert session_id(student, experiment(1)) == sessions[1]
 
-    pr["comments"].append({"databaseId": 12, "body": "<!-- senpai advisor review -->\nRetry."})
-    assert follow_up(student, snapshot, cursor).key == "followup:1:12:1"
-    training.start(student, "sleep 60", 5)
-    assert follow_up(student, snapshot, cursor) is None
+
+def test_agents_do_not_share_directories(student: Config):
+    blank = {"workdir": None, "state_dir": None}
+    alice = replace(student, **blank)
+    advisor = replace(student, role="advisor", student_name="", **blank)
+    assert alice.workdir == Path("target/alice").resolve()
+    assert alice.state_dir == Path("state/alice").resolve()
+    assert advisor.workdir == Path("target/advisor").resolve()
+    assert advisor.state_dir == Path("state/advisor").resolve()
+    with pytest.raises(ValueError, match="student_name"):
+        replace(student, student_name="")
 
 
 def notes(cfg: Config, number: int) -> list[str]:
     """The texts of the advisor's comments on a pull request or issue."""
     posted = github.api(cfg, "GET", f"issues/{number}/comments")
     split = [github.split_comment(comment["body"]) for comment in posted]
-    return [text for author, _, text in split if author == "advisor"]
+    return [text for author, text in split if author == "advisor"]
 
 
-def test_checkout_clones_and_creates_a_missing_advisor_branch(cfg: Config):
-    new = replace(
-        cfg, advisor_branch=f"{cfg.advisor_branch}-new", workdir=cfg.workdir / "clone"
+def test_a_student_waits_for_the_advisor_to_create_the_branch(
+    cfg: Config, tmp_path: Path
+):
+    advisor = replace(
+        cfg,
+        advisor_branch=f"{cfg.advisor_branch}-new",
+        workdir=tmp_path / "advisor",
+        poll_seconds=1,
     )
-    checkout(new)
-    checkout(new)  # a restart finds the clone
-    github.delete_branch(new, new.advisor_branch)  # fails when it was not created
-    head = subprocess.run(
-        ["git", "-C", new.workdir, "branch", "--show-current"],
-        capture_output=True,
-        text=True,
+    student = replace(
+        advisor, role="student", student_name="alice", workdir=tmp_path / "alice"
     )
-    assert head.stdout.strip() == new.advisor_branch
-    assert (new.workdir / "program.md").exists()
+    late = threading.Timer(3, checkout, [advisor])
+    late.start()
+    checkout(student)
+    late.join()
+    for clone in (advisor, student):
+        assert git(clone, "branch", "--show-current") == clone.advisor_branch
+        assert (clone.workdir / "program.md").exists()
 
 
 def test_the_advisor_process_assigns_an_idle_student(cfg: Config, tmp_path: Path):
@@ -157,10 +164,12 @@ def test_the_advisor_process_assigns_an_idle_student(cfg: Config, tmp_path: Path
             time.sleep(2)
         advisor.terminate()
         advisor.wait()
-    [pr] = github.open_experiments(cfg)
-    assert sorted(github.label_names(pr)) == ["status:wip", "student:alice"]
-    assert pr["head"]["ref"].startswith(f"alice/{cfg.advisor_branch}/")
-    assert list(json.loads((state_dir / "cursor.json").read_text())) == ["idle:alice"]
+    [pr] = github.programme(cfg)["experiments"]
+    assert sorted(pr["labels"]) == ["status:wip", "student:alice"]
+    assert pr["headRefName"].startswith(f"alice/{cfg.advisor_branch}/")
+    assert list(json.loads((state_dir / "cursor.json").read_text())) == [
+        "reminder:idle:alice"
+    ]
 
 
 def test_a_human_message_is_steered_into_a_running_turn(
@@ -169,31 +178,33 @@ def test_a_human_message_is_steered_into_a_running_turn(
     cfg.students, cfg.poll_seconds = [], 1
     write_system_prompt(cfg)
     slow = open_issue("A slow task", "Run the shell command `sleep 10`.")
-    due = poll(cfg, {})
+    due = poll(cfg, {}, github.programme(cfg))
     late = open_issue(
         "A second task",
         "Use the comment tool to post the word banana on this issue.",
     )
     cursor = {}
 
-    turn = deliver(cfg, cursor, due)
+    turn = deliver(cfg, cursor, due, session_id(cfg, None))
 
     assert [event.key for event in due] == [f"issue:{slow}"]
     assert turn.steered == 1
     assert set(cursor) == {f"issue:{slow}", f"issue:{late}"}
     assert load_cursor(cfg) == cursor
     assert "banana" in " ".join(notes(cfg, late)).lower()
-    assert poll(cfg, cursor) == []
+    assert poll(cfg, cursor, github.programme(cfg)) == []
 
 
-def test_three_aborted_turns_stop_the_controller(cfg: Config):
+def test_three_failed_turns_stop_the_controller(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("GEMINI_API_KEY", "not-a-key")
     hasty = replace(
         cfg,
         students=["alice"],
         workdir=cfg.workdir / "clone",
         poll_seconds=1,
-        turn_deadline_minutes=0.02,
     )
-    with pytest.raises(RuntimeError, match="3 turns in a row were aborted"):
+    with pytest.raises(RuntimeError, match="3 turns in a row failed"):
         run(hasty)
     assert load_cursor(hasty) == {}

@@ -1,4 +1,5 @@
 {
   "defaultProjectTrust": "never",
-  "enableInstallTelemetry": false
+  "enableInstallTelemetry": false,
+  "retry": { "maxRetries": 10 }
 }

@@ -1,7 +1,7 @@
 # Senpai small core: design contract
 
-Status: agreed design. Steps 1 to 3 of the build order at the end of this file
-are built in `senpai/`. `SPEC.md` still describes the runtime that ships today. At cutover this file replaces `SPEC.md`.
+Status: agreed design. Steps 1 to 4 of the build order at the end of this file
+are built in `senpai/`; the acceptance run of step 4 is still to pass. `SPEC.md` still describes the runtime that ships today. At cutover this file replaces `SPEC.md`.
 
 ## Objective
 
@@ -49,6 +49,7 @@ The runtime code is at most **2,000 lines**.
 | Training | A tool starts the command detached. The turn ends. The controller wakes the student when the job exits, stalls, or times out. |
 | Topology | Training runs inside the student pod. No worker pods and no multi-node training in the first version. |
 | Mid-turn events | Human issues and human comments are steered into a running turn. Everything else waits for the turn to settle. |
+| Who can direct agents | People with write access to the target repository. The controller ignores issues, pull requests and comments from anyone else. |
 | Delivery state | One JSON cursor file per role. |
 | Runtime | The advisor and each student are plain commands that run anywhere. Kubernetes is YAML plus a small launcher. |
 | Tracing | A pi extension sends OpenTelemetry traces to W&B. It is an adapted copy of the `agent-lens.js` extension from the triage project. |
@@ -69,14 +70,19 @@ advisor pod                          student pod (one per student, has the GPU)
                                            training job (detached)
 ```
 
-Each controller clones the target repository into its working directory. The
-advisor checks out the advisor branch. A student checks out the branch of its
-current pull request.
+Each controller clones the target repository into its working directory, on the
+advisor branch. The advisor creates a missing advisor branch from `base_branch`,
+and a student waits for it. The clone uses the login of `gh` as its git credential, so the
+agent's pushes work with the same token. A restart keeps the clone as it is.
 
-The clone uses the login of `gh` as its git credential, so the agent's pushes
-work with the same token. When the advisor branch is missing, the advisor
-creates it from `base_branch`. After that the controller leaves git to the
-agent. It does not pull.
+When a student gets a new experiment, the controller stops the job of the old
+one, resets the checkout to the new branch and removes untracked files. Files
+that git ignores, such as datasets, stay. The clone remembers the number of its
+experiment in `git config senpai.experiment`. In all other cases the controller
+leaves git to the agent. It does not pull.
+
+The working and state directories carry the agent's name by default, so an
+advisor and its students can run from one folder.
 
 ## Turn loop
 
@@ -95,8 +101,10 @@ The controller is one loop, the same for both roles:
 7. After the turn settles, record the delivered events in the cursor file and
    close pi.
 
-An aborted turn records nothing, so its events are delivered again. Three
-aborted turns in a row stop the controller with an error.
+A turn also fails when its last model call failed, or when pi reports that the
+`senpai` tool server is not connected. pi retries a failed model call for about
+six minutes first. A failed turn records nothing, so its events are delivered
+again. Three failed turns in a row stop the controller with an error.
 
 The cursor file is `<state_dir>/cursor.json`. It maps each delivered event to
 its delivery time. The events of one turn are joined into one prompt. Each
@@ -107,13 +115,9 @@ the queue, is not recorded, and starts the next turn.
 The advisor's session ID is derived from the repository, the advisor branch
 and the role. A restart resumes the same session with no stored ID.
 
-A failed GitHub read stops the controller with an error. Whatever supervises
-the process restarts it, and the events are delivered again.
-
-After a student turn settles, the controller checks the pull request. If it is
-still `status:wip`, no training job is running and no result was submitted, the
-controller sends one follow-up prompt asking the student to continue or to say
-why it stopped. It does this at most twice per assignment revision.
+A poll of GitHub is tried five times, ten seconds apart. When all fail, the
+controller stops with an error. Whatever supervises the process restarts it,
+and the events are delivered again.
 
 ## GitHub protocol
 
@@ -126,39 +130,42 @@ An experiment is one pull request whose base is the advisor branch.
 | Label `status:review` | The advisor's move: results are submitted. |
 | Merged or closed | The experiment is finished. There are no other status labels. |
 | Label `senpai:<advisor_branch>` on an issue | A human message to the advisor. Add `student:<name>` to address one student. |
-| Comment first line `<!-- senpai <author> <kind> -->` | A comment written by an agent. `author` is `advisor` or `student:<name>`. `kind` is `result`, `review` or `note`. |
+| Comment first line `<!-- senpai <author> -->` | A comment written by an agent. `author` is `advisor` or `student:<name>`. |
 
 A comment without the marker counts as human. Agents post through the `comment`
 tool so their own comments carry it. A student has at most one open experiment.
 
-Experiment branches are named `<student>/<advisor_branch>/<slug>`. The advisor
-branch cannot be the prefix: git has no branch `a/b` while branch `a` exists.
+Experiment branches are named `<student>/<advisor_branch>/<slug>-<random>`. The
+random part lets a title be used again. The advisor branch cannot be the
+prefix: git has no branch `a/b` while branch `a` exists. Senpai does not delete
+experiment branches. The repository setting that deletes merged branches works.
 
 ### Events
 
-| Role | Event | Source | Steered mid-turn |
+There are two kinds. A **reminder** says that the agent has the next move. It is
+repeated every `nudge_minutes` for as long as that is true, and forgotten when
+it is not, so it is due at once the next time. Every other event is delivered
+once.
+
+| Role | Event | Source | Kind |
 |---|---|---|---|
-| Advisor | A student is idle | Roster member with no open experiment. Repeated every `nudge_minutes` until assigned. | No |
-| Advisor | Results ready | A `status:review` pull request with a new `result` comment. | No |
-| Advisor | Human message | A new human issue or human comment in the programme. | Yes |
-| Student | New assignment | A `status:wip` pull request for this student that has no session yet. | No |
-| Student | Changes requested | A known pull request back at `status:wip` with a new `review` comment. | No |
-| Student | Training finished, stalled or timed out | The local job directory. | No |
-| Student | Human message | A new human comment on its pull request, or an issue addressed to it. | Yes |
-| Student | Restarted | The controller started and found an open `status:wip` pull request. | No |
+| Advisor | A student is idle | A student in the roster has no open experiment. | Reminder |
+| Advisor | An experiment is under review | A pull request at `status:review`. | Reminder |
+| Student | The experiment waits for the student | Its pull request is at `status:wip` and no training job is running. | Reminder |
+| Student | Training ended or stalled | The local job directory. | Once |
+| Both | Comment | A comment by another agent or a human on an experiment or issue of this agent. | Once; a human's is steered mid-turn |
+| Both | Human issue | An open issue with the programme label. One with a `student:` label goes only to that student. | Once; steered mid-turn |
+
+The reminders replace separate events for an assignment, requested changes, a
+restart and a turn that ended too early. An experiment that a human reopens or
+relabels needs no event of its own either.
 
 When a student's pull request is merged or closed, the controller stops its
-training job and returns the checkout to the advisor branch.
+training job.
 
 Each poll is one GraphQL query: the open pull requests on the advisor branch
 and the open issues with the programme label, each with its labels and its
 last 50 comments. It reads at most 50 pull requests and 50 issues.
-
-- The idle reminder of a student is forgotten when the student has an
-  experiment, so the advisor hears at once when the student is idle again.
-- "Results ready" carries the latest `result` comment and is delivered once
-  for that comment.
-- The advisor does not receive an issue that has a `student:` label.
 
 ## Tools
 
@@ -168,35 +175,43 @@ registers only the tools of its role.
 
 | Role | Tool | What it does |
 |---|---|---|
-| Advisor | `assign_experiment(student, title, hypothesis, instructions)` | Refuses if the student has an open experiment. Creates the branch with an empty commit, opens the pull request with the two labels and the assignment as its body. |
-| Advisor | `request_changes(pr, feedback)` | Posts a `review` comment and moves the label from `status:review` to `status:wip`. |
-| Advisor | `merge_experiment(pr, summary)` | Requires `status:review`. Squash-merges into the advisor branch, posts the summary and deletes the branch. On a merge conflict it changes nothing and says so. |
-| Advisor | `close_experiment(pr, reason)` | Posts the reason, closes the pull request and deletes the branch. |
-| Student | `run_training(command, timeout_minutes)` | Refuses if a job is running. Starts the command detached in its own process group and returns at once. |
-| Student | `stop_training()` | Kills the running job's process group. |
-| Student | `submit_result(wandb_run_ids, summary)` | Requires a clean checkout whose head is pushed and no running job. Reads each run's state, URL and numeric summary metrics from W&B, posts a `result` comment with them and moves the label to `status:review`. |
-| Both | `comment(number, body)` | Posts a marked `note` comment on a pull request or issue. |
+| Advisor | `assign_experiment(student, title, hypothesis, instructions)` | Refuses if the student has an open experiment. Creates a new branch with an empty commit, opens the pull request with the two labels and the assignment as its body. |
+| Advisor | `request_changes(pr, feedback)` | Posts the feedback and moves the label from `status:review` to `status:wip`. |
+| Advisor | `merge_experiment(pr, commit, summary)` | Requires `status:review`. Squash-merges the reviewed commit into the advisor branch and posts the summary. GitHub refuses when the branch has moved since the review, or on a merge conflict. Then nothing changes. |
+| Advisor | `close_experiment(pr, reason)` | Closes the pull request and posts the reason. |
+| Student | `run_training(command, timeout_minutes)` | Requires an experiment at `status:wip` and no running job. Starts the command detached in its own process group and returns at once. |
+| Student | `stop_training()` | Stops the running job's process group. The log stays. |
+| Student | `submit_result(wandb_run_ids, summary)` | Requires an experiment at `status:wip`, a clean checkout whose head is pushed and no running job. Reads each run's state, URL and numeric summary metrics from W&B, posts a comment with them, the commit and the summary, and moves the label to `status:review`. |
+| Both | `comment(number, body)` | Posts a marked comment on a pull request or issue. |
 
 Every tool returns within pi's 60 second tool timeout. Each tool checks its
-precondition first, so calling it twice is safe. A refusal is a tool error
-that says what is wrong. `assign_experiment` also refuses a student that is
-not in the roster. The merge summary and the close reason are posted as
-`review` comments.
+precondition first. A refusal is a tool error that says what is wrong.
+`assign_experiment` also refuses a student that is not in the roster. An
+assignment that failed half way can be repeated, because each one has its own
+branch. A pull request that it left without labels shows up as an open
+experiment without a student, and `close_experiment` closes it.
 
 Reads have no tools. Agents list experiments with `gh` as the skills show.
 
 ## Training job
 
-`run_training` writes one job directory under the state directory: the
-command, the process ID, the log, the start time and, when the command ends,
-its exit code. The job outlives the pi process and a controller restart.
+Each `run_training` writes a directory `<state_dir>/jobs/<number>`: the record
+of the job (pull request, command, process ID, start time and limit), its log
+and, when it ends, its outcome. The job outlives the pi process and a
+controller restart. The directories are kept.
+
+The job holds a file lock on its log. The operating system releases the lock
+when the last process of the job has ended, so a process ID that is used again
+is never taken for the job.
 
 The controller reports three outcomes, each with the last lines of the log:
 
-- the exit code file appeared;
+- the job ended, with its exit code, or was killed from outside;
 - the log has not grown for `stall_minutes` (reported once per stall); or
 - the job ran longer than its `timeout_minutes`, in which case the controller
-  kills it first.
+  stops it first.
+
+A job that the student stopped itself is not reported.
 
 ## pi integration
 
@@ -229,7 +244,7 @@ is `sh -c` over three variables the controller sets for pi:
 | Variable | Content |
 |---|---|
 | `SENPAI_PYTHON` | The controller's Python interpreter. |
-| `SENPAI_ROOT` | This repository, put on the tool server's `PYTHONPATH`. |
+| `SENPAI_ROOT` | This repository. The tool server starts in it, so a training job keeps the `PYTHONPATH` of the controller. |
 | `SENPAI_CONFIG` | The launch configuration as JSON. The paths in it are absolute. |
 
 Consequences:
@@ -248,12 +263,13 @@ The system suffix file is written once when the controller starts. It joins
 short launch context (role, student name, repository, advisor branch, W&B
 project, limits). The rule for finding `program.md` is unchanged.
 
-RPC commands used: `prompt`, `steer`, `abort` and `get_last_assistant_text`.
-Events used: `agent_settled` to end a turn, any event as a sign of life,
-`queue_update` to count the steered messages that reached the agent, and
-`tool_execution_start` and `tool_execution_end` for the controller's log.
-`get_last_assistant_text` leaves out `text` when a turn has no assistant text.
-After an `abort`, pi gets 60 seconds to settle before the controller kills it.
+RPC commands used: `prompt`, `steer` and `abort`. Events used: `agent_settled`
+to end a turn, any event as a sign of life, `message_end` for the agent's last
+message and its error, `queue_update` to count the steered messages that
+reached the agent, and `tool_execution_start` and `tool_execution_end` for the
+controller's log. pi waits ten seconds for a tool server and then goes on
+without it. It reports that with an `extension_ui_request` that starts with
+"MCP", which fails the turn. After an `abort`, pi gets 60 seconds to settle before the controller kills it.
 
 ## Package layout and line budget
 
@@ -264,7 +280,7 @@ senpai/
   pi.py          180   write the system suffix; run one turn with steering, deadline and abort
   github.py      250   thin wrapper over the gh command
   events.py      250   poll GitHub and the job into events; cursor file
-  controller.py  240   the loop: events into turns, cursor file, follow-up prompts
+  controller.py  240   the loop: checkout, sessions, events into turns
   training.py    120   start, inspect and stop the detached job
   tools.py       350   the eight tools
   launch.py      200   render the Kubernetes YAML and apply it
@@ -289,10 +305,10 @@ flags, or both. Secrets come from `.env`.
 | `role`, `student_name` | Which controller this process is. |
 | `target_repo`, `base_branch`, `advisor_branch` | The target repository and the programme's integration branch. |
 | `students` | The roster the advisor assigns to. |
-| `workdir`, `state_dir` | The target checkout, and sessions, cursor and job. |
+| `workdir`, `state_dir` | The target checkout, and sessions, cursor and jobs. Blank is `target/<agent>` and `state/<agent>`. |
 | `program_path`, `skills_path`, `research_state_path` | Paths inside the target repository. |
 | `advisor_model`, `student_model` | pi model strings, with thinking level. |
-| `poll_seconds`, `nudge_minutes` | Polling and idle-student reminders. |
+| `poll_seconds`, `nudge_minutes` | Polling and reminders. |
 | `turn_deadline_minutes`, `silence_minutes` | Turn guardrails. |
 | `stall_minutes`, `max_training_minutes` | Training guardrails. |
 | `wandb_entity`, `wandb_project` | Metrics and traces. |
@@ -319,6 +335,8 @@ Checked by the live tests in `tests_core/test_pi.py` on pi 1.5.2:
   the first turn.
 - `steer` reaches a turn while a tool call runs.
 - `abort` stops a turn that passed its deadline. pi settles within seconds.
+- A turn fails when the model refuses the call and when the tool server does not
+  start.
 - `--skill` given a directory loads the skills in it, and the existing alphaxiv
   skill loads unchanged. Skills in a target's `.pi/skills` and `.agents/skills`
   do not load.
@@ -326,8 +344,8 @@ Checked by the live tests in `tests_core/test_pi.py` on pi 1.5.2:
 Checked by the live tests in `tests_core/test_tools.py` on a real repository:
 
 - Each advisor tool transition and each refusal: assign, a busy or unknown
-  student, request changes, merge, a merge conflict that changes nothing,
-  close, and a marked comment for each role.
+  student, request changes, merge, a branch that moved after the review and a
+  merge conflict that change nothing, close, and a marked comment for each role.
 - GitHub creates the `student:` and `status:` labels when they are first set.
 - pi connects the tool server from `senpai/pi/mcp.json` and each role gets
   only its tools.
@@ -337,12 +355,17 @@ Checked by the live tests in `tests_core/test_tools.py` on a real repository:
 Checked by `tests_core/test_events.py`, with plain tests on hand-made data and
 one test on a real repository:
 
-- An idle student is reported, then again after `nudge_minutes`, and at once
-  after its experiment ends.
-- Results are reported once, and only under `status:review`.
-- A comment without the marker and an issue are human messages. An issue that
-  names a student is not the advisor's.
+- A reminder comes, comes again after `nudge_minutes`, and comes at once when
+  it holds again.
+- A comment by the other agent or a human is delivered once. Only a human's is
+  steered.
+- An issue that names a student is not the advisor's.
+- What people without write access wrote is left out.
+- A failed poll is tried again.
 - The cursor is read back from its file.
+
+Checked by `tests_core/test_training.py` with real processes: a job's exit code,
+stall, timeout and stop, and a process ID that now belongs to another process.
 
 Checked by the live tests in `tests_core/test_controller.py`:
 
@@ -350,8 +373,13 @@ Checked by the live tests in `tests_core/test_controller.py`:
   assigns an experiment to the idle student. The cursor then holds that event.
 - A human issue opened during a turn is steered into it and answered. Both
   issues are recorded.
-- Three aborted turns stop the controller and record nothing.
-- The checkout creates a missing advisor branch and survives a restart.
+- Three failed turns stop the controller and record nothing.
+- The advisor creates a missing advisor branch, and a student waits for it.
+
+Checked there with a local git remote:
+
+- A student keeps its files, branch and job across a restart. A new experiment
+  starts from the remote branch without old files and stops the old job.
 
 Checked with a throwaway script on pi 1.5.2:
 
@@ -398,7 +426,7 @@ Each step ends with something that runs.
 1. `pi.py`: one live turn from Python with the system suffix. Done.
 2. `github.py` and the advisor tools, against the toy repository. Done.
 3. `events.py`, `controller.py` and `__main__.py`: the advisor assigns an experiment to an idle student. Done.
-4. `training.py`, the student tools and the student loop: the local acceptance run passes.
+4. `training.py`, the student tools and the student loop. Done. The local acceptance run still has to pass.
 5. Tracing extension, `pi_exa`, prompts and skills.
 6. `launch.py`, Kubernetes YAML and Node in the images: a cluster run.
 7. Cutover: delete `senpai_agent/`, its tests, `plugins/` and the OpenHands

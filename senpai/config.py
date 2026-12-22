@@ -5,6 +5,13 @@ from pathlib import Path
 from typing import Literal
 
 
+def save(path: Path, text: str) -> None:
+    """Replace a file in one step, so that nobody reads half of it."""
+    partial = path.with_suffix(".tmp")
+    partial.write_text(text)
+    partial.replace(path)
+
+
 @dataclass
 class Config:
     """One advisor or one student controller."""
@@ -19,8 +26,9 @@ class Config:
     base_branch: str = "main"  # the advisor creates a missing advisor branch from it
 
     # paths
-    workdir: Path = Path("target")  # checkout of the target repository
-    state_dir: Path = Path("state")  # sessions, system prompt, cursor and training job
+    workdir: Path | None = None  # target checkout; blank is target/<agent name>
+    # sessions, system prompt, cursor and training jobs; blank is state/<agent name>
+    state_dir: Path | None = None
     program_path: str = ""  # target-relative program.md; blank finds the only one
     skills_path: str = ""  # target-relative directory of skills
     # the advisor's long-term notes, a file on the advisor branch
@@ -32,16 +40,18 @@ class Config:
 
     # limits
     poll_seconds: float = 30  # how often the controller looks for new events
-    nudge_minutes: float = 30  # how often the advisor hears about an idle student
-    turn_deadline_minutes: float = 120  # a turn is aborted after this long
-    silence_minutes: float = 20  # a turn is aborted when pi emits nothing for this long
-    stall_minutes: float = 20  # a training job is reported stalled after this long with no log growth
+    nudge_minutes: float = 30  # how often an agent hears that it has the next move
+    turn_deadline_minutes: float = 120  # a turn is stopped after this long
+    silence_minutes: float = 20  # a turn is stopped when pi emits nothing for this long
+    stall_minutes: float = 20  # a job that logs nothing for this long is stalled
     max_training_minutes: float = 240  # a training run is killed after this long
 
     def __post_init__(self):
+        if self.role == "student" and not self.student_name:
+            raise ValueError("a student needs a student_name")
         # absolute, because the tool server that pi starts runs in another directory
-        self.workdir = Path(self.workdir).resolve()
-        self.state_dir = Path(self.state_dir).resolve()
+        self.workdir = Path(self.workdir or f"target/{self.name}").resolve()
+        self.state_dir = Path(self.state_dir or f"state/{self.name}").resolve()
 
     @property
     def name(self) -> str:
