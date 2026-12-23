@@ -49,8 +49,8 @@ jobs:
             "litellm>=1.108.3" \
             "weave>=0.53.11,<0.54" \
             "weave-openhands @ git+https://github.com/morganmcg1/weave-openhands.git@bdc58d4190c3df064fc3fe173de76c510bf15abf" \
-            "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@29b8a6770f790c498c66719991845fd4b7802c46#subdirectory=openhands-sdk" \
-            "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@29b8a6770f790c498c66719991845fd4b7802c46#subdirectory=openhands-tools"
+            "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@7e275d6676df55b4fa7a3f80785eadf878653151#subdirectory=openhands-sdk" \
+            "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@7e275d6676df55b4fa7a3f80785eadf878653151#subdirectory=openhands-tools"
 
       - name: Test the complete control plane (no cluster)
         run: |

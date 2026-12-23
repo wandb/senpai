@@ -46,7 +46,7 @@ CUSTOM_OPENAI_ENDPOINT = CustomOpenAIEndpoint(
 def test_openhands_fork_revision_is_consistent_across_install_paths():
     package_names = {"openhands-sdk", "openhands-tools"}
     fork_url = "git+https://github.com/morganmcg1/software-agent-sdk.git"
-    fork_revision = "29b8a6770f790c498c66719991845fd4b7802c46"
+    fork_revision = "7e275d6676df55b4fa7a3f80785eadf878653151"
     expected_requirements = {
         f"{name} @ {fork_url}@{fork_revision}#subdirectory={name}"
         for name in package_names
