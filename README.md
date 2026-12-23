@@ -185,15 +185,14 @@ example, configure Claude Opus 5.5 as `anthropic/claude-opus-5-5`. Anthropic
 Sonnet 5 stays provider-native and is sent as `output_config.effort: max`; it
 does not enable OpenAI Pro mode.
 
-Use `openai/gpt-6-astra` for GPT-6 Astra. Senpai sends tool calls through
-Responses and preserves `low`, `medium`, `high`, `xhigh`, or `max`; Astra rejects
-`none`. As with GPT-5.6, `max` also enables OpenAI Pro mode. Astra uses the
-30-minute explicit cache, provider-native compaction, and its documented
-1,050,000-token total context and 128,000-token output limits. It does not send
-sampling parameters. Change the main and smart/fast/frontier profile models
-independently, retaining each profile's reasoning effort.
+Use `openai/gpt-6.3-astra` for GPT-6.3 Astra. It accepts `low`, `medium`,
+`high`, `xhigh`, and `max`. At `max`, GPT-6.3 Astra runs in standard mode.
+The older `openai/gpt-6-astra` and GPT-5.6 profiles use Pro mode at `max`.
+Both Astra profiles use stored Responses, explicit 30-minute prompt caching,
+and native compaction. They allow 922,000 input tokens and 128,000 output
+tokens in a 1,050,000-token context window.
 
-`compaction_trigger_tokens` sets the compaction limit, 600000 by default. OpenAI
+`compaction_trigger_tokens` sets the compaction trigger, 600000 by default. OpenAI
 and Anthropic apply it natively for their models. Every other model, including
 `wandb/` and `custom_openai/` ones, uses the OpenHands summarizing condenser,
 which compacts when the counted input exceeds `compaction_trigger_tokens` (or
@@ -208,6 +207,11 @@ input limit so LiteLLM's approximate token count has room to err, for example
 160000 on a 196,608-token input limit; the launcher warns when it is not below
 a `custom_openai/` endpoint's limit.
 
+OpenAI compactions appear as `ResponsesCompactionEvent` entries in the
+conversation log. The advisor saves a snapshot with `update_research_state`
+and can search `$SENPAI_OPENHANDS_STATE_DIR/research-state.json` for exact
+identifiers and decisions. Compaction never queues the file as a new message.
+
 The advisor and students can compact at different sizes.
 `advisor_compaction_trigger_tokens` and `student_compaction_trigger_tokens`, and
 the matching `advisor_compaction_trigger_events` and
@@ -220,12 +224,12 @@ and discussion from that token trigger. Those profiles run the same models in
 every pod, so a trigger sized for the advisor's window never reaches a smaller
 helper model. The launcher applies the minimums to each role's values. It warns
 about a `custom_openai/` input limit only for the settings that `custom_openai/`
-profiles use. This example runs the advisor on GPT-6 Astra next to DeepSeek
-students and helpers:
+profiles use. This example runs the advisor on GPT-6.3 Astra alongside
+DeepSeek students and helpers.
 
 ```yaml
-advisor_model: openai/gpt-6-astra
-frontier_model: openai/gpt-6-astra
+advisor_model: openai/gpt-6.3-astra
+frontier_model: openai/gpt-6.3-astra
 student_model: custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017
 student_reasoning_effort: xhigh
 smart_model: custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017

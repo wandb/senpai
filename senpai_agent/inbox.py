@@ -38,7 +38,6 @@ EXACT_ONCE_EVENT_KINDS = frozenset(
 )
 STEERING_PRIORITIES = {
     "assignment_superseded": QUEUE_PRIORITY,
-    "context_compacted": QUEUE_PRIORITY,
     "human_issue": STEER_PRIORITY,
     "human_pr_comment": STEER_PRIORITY,
     "student_pr_feedback": QUEUE_PRIORITY,
@@ -286,6 +285,18 @@ class PersistentInbox:
                 ADD COLUMN priority INTEGER NOT NULL DEFAULT 0
                 """
             )
+        # Retire snapshots queued by older advisors, including notices attached
+        # to a turn whose other messages have already reached the model.
+        retired = self._connection.execute(
+            """
+            DELETE FROM inbox_messages
+            WHERE state = 'pending' AND event_key GLOB 'context_compacted:*'
+            RETURNING turn_id
+            """
+        ).fetchall()
+        for row in retired:
+            if row["turn_id"] is not None:
+                self._refresh_turn_state(self._connection, row["turn_id"])
         if legacy_path is not None and legacy_path.is_file():
             self._import_legacy_deliveries(legacy_path)
         self._connection.commit()
@@ -1183,6 +1194,10 @@ class PersistentInbox:
                 ),
             )
             for position, message in enumerate(original.events, start=1):
+                if message.event_key and message.event_key.startswith(
+                    "context_compacted:"
+                ):
+                    continue
                 delivery_id = str(uuid.uuid4())
                 database.execute(
                     """

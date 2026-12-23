@@ -47,7 +47,6 @@ from senpai_agent.inbox import (
     events_after_turn_delivery,
     turn_has_finished_response,
 )
-from senpai_agent.research_state import compaction_event
 from senpai_agent.secrets import (
     BUILTIN_CONVERSATION_SECRET_ENV_NAMES,
     GITHUB_TOKEN_ENV_NAMES,
@@ -75,7 +74,12 @@ from openhands.sdk import LLM, Agent, AgentContext, LocalConversation, Tool
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.conversation import ConversationExecutionStatus, ConversationState
-from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    MessageEvent,
+    ObservationEvent,
+    ResponsesCompactionEvent,
+)
 from openhands.sdk.event.condenser import Condensation
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.plugin import PluginSource
@@ -124,7 +128,12 @@ from senpai_agent.program_context import (
     PROGRAM_PATH_ENV,
     PROGRAM_SOURCE_COMMIT_ENV,
 )
-from senpai_agent.reasoning_effort import REASONING_EFFORTS, openhands_reasoning_effort
+from senpai_agent.reasoning_effort import (
+    OPENAI_ASTRA_MODELS,
+    REASONING_EFFORTS,
+    openhands_reasoning_effort,
+    supports_openai_pro,
+)
 from senpai_agent.PROMPTS import (
     COMPACTION_SUMMARY_PROMPT,
     DELEGATED_RESULT_SUMMARY_PROMPT,
@@ -276,11 +285,7 @@ def parse_runner_args(argv: Sequence[str] | None = None) -> RunnerArgs:
 
 
 def _uses_openai_pro_mode(model: str, reasoning_effort: str | None) -> bool:
-    return (
-        reasoning_effort is not None
-        and model.split("/", 1)[0].lower() == "openai"
-        and openhands_reasoning_effort(reasoning_effort, model) == "max"
-    )
+    return reasoning_effort == "max" and supports_openai_pro(model)
 
 
 def _openai_pro_reasoning(
@@ -1132,7 +1137,7 @@ def prompt_cache_configuration(model: str) -> dict[str, object]:
     if provider == "anthropic" and "prompt_cache_ttl" in LLM.model_fields:
         return {"prompt_cache_ttl": "1h"}
     if provider == "openai":
-        if model_name.startswith("gpt-5.6") or model_name == "gpt-6-astra":
+        if model_name.startswith("gpt-5.6") or model_name in OPENAI_ASTRA_MODELS:
             return {
                 "prompt_cache_retention": None,
                 "responses_prompt_cache_breakpoint": True,
@@ -1158,7 +1163,8 @@ def openai_responses_configuration(
     model: str,
     reasoning_effort: str | None = None,
 ) -> dict[str, object]:
-    if model.split("/", 1)[0].lower() != "openai":
+    provider, _, model_name = model.lower().partition("/")
+    if provider != "openai":
         return {}
     configuration: dict[str, object] = {
         "api_mode": "responses",
@@ -1168,6 +1174,16 @@ def openai_responses_configuration(
         "responses_store": True,
         "responses_use_previous_response_id": True,
     }
+    if model_name in OPENAI_ASTRA_MODELS:
+        # LiteLLM's bundled catalog lacks GPT-6.3 Astra.
+        configuration.update(
+            max_input_tokens=922_000,
+            capability_overrides={
+                "supports_vision": True,
+                "supports_reasoning_effort": True,
+                "supports_sampling_params": False,
+            },
+        )
     if reasoning := _openai_pro_reasoning(model, reasoning_effort):
         configuration["litellm_extra_body"] = {
             "reasoning": reasoning,
@@ -1280,6 +1296,21 @@ def model_runtime_configuration(
         return configuration
 
     configuration: dict[str, object] = {}
+    # The SDK now caps inferred outputs at 16,384 tokens. Keep the full
+    # generation budget on the direct profiles that support it.
+    if model.lower() in {
+        "openai/gpt-5.6",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-6-astra",
+        "openai/gpt-6.3-astra",
+        "anthropic/claude-opus-4-8",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-fable-5",
+        "anthropic/claude-fable-5-1",
+    }:
+        configuration["max_output_tokens"] = 128_000
     extra_body: dict[str, object] = {}
     for options in (
         prompt_cache_configuration(model),
@@ -1300,44 +1331,25 @@ def local_event_db_path(config: RunnerConfig) -> Path:
     return config.state_dir / f"{config.role}-events.sqlite3"
 
 
-def compaction_trigger(event: object) -> str | None:
-    """Name the compaction an event records, if it records one.
+def log_compaction(event: object) -> None:
+    """Report compaction metadata without sending anything to the model."""
 
-    The OpenHands condenser appends a Condensation event; Anthropic's
-    server-side compaction returns a compaction block on the action produced
-    by the request that compacted the context.
-    """
-
-    if isinstance(event, Condensation):
-        return "condenser"
-    if getattr(event, "anthropic_compaction_blocks", None):
-        return "anthropic"
-    return None
-
-
-def announce_compaction(config: RunnerConfig, event: object) -> bool:
-    """Queue the saved research state for the advisor after a compaction.
-
-    The event pump and the controller deliver it like any other local event,
-    so the state reaches the model at the next safe step boundary.
-    """
-
-    trigger = compaction_trigger(event)
-    if trigger is None or config.role != "advisor" or config.child:
-        return False
-    notice = compaction_event(
-        config.state_dir,
-        trigger=trigger,
-        event_id=str(getattr(event, "id", "")) or uuid.uuid4().hex,
-    )
-    with LocalEventStore(local_event_db_path(config)) as store:
-        store.enqueue(notice)
+    if isinstance(event, ResponsesCompactionEvent):
+        metadata = f"trigger=openai item_id={event.item_id}"
+    elif isinstance(event, Condensation):
+        metadata = "trigger=condenser"
+    elif isinstance(event, (ActionEvent, MessageEvent)):
+        message = event.llm_message if isinstance(event, MessageEvent) else event
+        if not message.anthropic_compaction_blocks:
+            return
+        metadata = "trigger=anthropic"
+    else:
+        return
     print(
-        f"OPENHANDS_COMPACTION trigger={trigger} event_key={notice.dedupe_key}",
+        f"OPENHANDS_COMPACTION {metadata} event_id={event.id}",
         file=sys.stderr,
         flush=True,
     )
-    return True
 
 
 def scrub_model_credentials(
@@ -1914,6 +1926,7 @@ def run_openhands[ResponseT: BaseModel](
     file_agents = sanitized_agent_definitions(config.workspace)
     available_agents = [definition.name for definition in file_agents]
     project_skills = sanitized_project_skills(config.workspace)
+    os.environ["SENPAI_OPENHANDS_STATE_DIR"] = str(config.state_dir)
     os.environ["SENPAI_CONVERSATION_ID"] = config.conversation_id.hex
 
     print(
@@ -2048,6 +2061,8 @@ def run_openhands[ResponseT: BaseModel](
             ),
         )
         llm.set_request_scope(model_request)
+        # Think is now opt-in. Keep the tools of saved agents.
+        builtin_tools = ["FinishTool", "ThinkTool"]
         if config.agent_name:
             definition = depth_aware_child_definition(
                 find_named_agent(config.agent_name, file_agents),
@@ -2061,6 +2076,7 @@ def run_openhands[ResponseT: BaseModel](
             agent = agent.model_copy(
                 update={
                     "llm": apply_reasoning_profile(agent.llm),
+                    "include_default_tools": builtin_tools,
                     "tools": senpai_terminal_tools(
                         agent.tools, config.role, child=config.child
                     ),
@@ -2094,6 +2110,7 @@ def run_openhands[ResponseT: BaseModel](
             agent = Agent(
                 llm=llm,
                 tools=build_main_tools(config),
+                include_default_tools=builtin_tools,
                 agent_context=build_main_agent_context(
                     config.instructions,
                     project_skills,
@@ -2120,7 +2137,7 @@ def run_openhands[ResponseT: BaseModel](
             if on_activity is not None:
                 on_activity()
             print_event(event)
-            announce_compaction(config, event)
+            log_compaction(event)
 
         conversation = LocalConversation(
             agent=agent,

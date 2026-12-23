@@ -106,6 +106,11 @@ Model-convertible types normally are `SystemPromptEvent`, `MessageEvent`,
 `ActionEvent`, `ObservationEvent`, `UserRejectObservation`, and `AgentErrorEvent`. Exclude
 `HookExecutionEvent` and other orchestration-only records.
 
+For OpenAI, count `ResponsesCompactionEvent` records on the active branch.
+Use `item_id` to identify the compaction and `llm_response_id` to locate the
+response. Exclude the event from model input. The event does not report
+the number of tokens removed.
+
 ## 5. Group responses and join usage
 
 Read `base_state.stats.usage_to_metrics.<usage-namespace>.token_usages[]`; discover the namespace, not

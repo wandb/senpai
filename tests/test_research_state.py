@@ -1,34 +1,32 @@
-"""The compact research state survives compaction and reaches the advisor."""
+"""The advisor can search its saved research state on demand."""
 
 import json
+import os
 import re
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from openhands.sdk.conversation import ConversationExecutionStatus
-from openhands.sdk.event import ActionEvent
+from openhands.sdk.event import ActionEvent, MessageEvent, ResponsesCompactionEvent
 from openhands.sdk.event.condenser import Condensation
-from openhands.sdk.llm import MessageToolCall, TextContent
+from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.llm.message import AnthropicCompactionBlock
 from openhands.sdk.tool.builtins import FinishAction
 from openhands_support import isolate_agent_discovery, runtime_config
 
 import senpai_agent.openhands_runner as runner
-from senpai_agent.inbox import QUEUE_PRIORITY, STEERING_PRIORITIES
+from senpai_agent.inbox import DeliveryState, PersistentInbox
 from senpai_agent.local_events import LocalEvent, LocalEventStore
-from senpai_agent.mailbox import ControllerEvent
 from senpai_agent.PROMPTS import COMPACTION_SUMMARY_PROMPT
 from senpai_agent.research_state import (
     MAX_RESEARCH_STATE_BYTES,
     CurrentBest,
     LaneInFlight,
+    ResearchState,
     ResearchStateContent,
     UpdateResearchStateAction,
     UpdateResearchStateTool,
-    compaction_event,
-    load_research_state,
     render_research_state,
     research_state_path,
     save_research_state,
@@ -101,8 +99,7 @@ def test_update_research_state_tool_round_trips_through_a_bounded_private_file(
     assert observation.path == str(path)
     assert re.fullmatch(STAMP, observation.updated_at)
     assert path.stat().st_mode & 0o777 == 0o600
-    loaded = load_research_state(path)
-    assert loaded is not None
+    loaded = ResearchState.model_validate_json(path.read_text())
     assert ResearchStateContent(**loaded.model_dump(exclude={"updated_at"})) == content()
     assert loaded.updated_at == observation.updated_at
     assert observation.bytes == len(path.read_bytes())
@@ -110,10 +107,18 @@ def test_update_research_state_tool_round_trips_through_a_bounded_private_file(
 
     tool(UpdateResearchStateAction(state=content(lanes_in_flight=[])))
 
-    replaced = load_research_state(path)
-    assert replaced is not None and replaced.lanes_in_flight == []
+    assert json.loads(path.read_text())["lanes_in_flight"] == []
     assert tool.name == "update_research_state"
-    assert "re-sends this file verbatim after every context compaction" in tool.description
+    assert str(path) in tool.description
+    assert "re-sends" not in tool.description
+
+
+def test_advisor_knows_where_to_search_the_state_after_compaction():
+    role = Path(__file__).parents[1] / "system_instructions" / "ADVISOR.md"
+    instructions = role.read_text()
+    assert "$SENPAI_OPENHANDS_STATE_DIR/research-state.json" in instructions
+    assert "update_research_state" in instructions
+    assert "re-sends" not in instructions
 
 
 def test_oversized_research_state_is_rejected_and_leaves_the_file_untouched(
@@ -126,107 +131,59 @@ def test_oversized_research_state_is_rejected_and_leaves_the_file_untouched(
     with pytest.raises(ValueError, match=str(MAX_RESEARCH_STATE_BYTES)):
         save_research_state(path, bloated)
 
-    assert load_research_state(path) == saved
+    assert ResearchState.model_validate_json(path.read_text()) == saved
     assert [entry.name for entry in path.parent.iterdir()] == [path.name]
 
 
-def test_compaction_event_resends_the_saved_state_verbatim_on_both_delivery_paths(
-    tmp_path: Path,
-):
-    saved = save_research_state(
-        research_state_path(tmp_path),
-        content(),
-        now=datetime(2026, 11, 1, 2, 3, tzinfo=UTC),
+def test_restart_retires_old_compaction_notices_and_preserves_other_events(tmp_path):
+    notice = LocalEvent(
+        kind="context_compacted",
+        dedupe_key="context_compacted:old",
+        payload={"research_state": {"operator_rules": ["stale rule"]}},
     )
+    work = LocalEvent(kind="human_issue", dedupe_key="issue:1", payload={})
+    with LocalEventStore(tmp_path / "events.db") as store:
+        store.enqueue(notice)
+        store.enqueue(work)
+    with LocalEventStore(tmp_path / "events.db") as store:
+        assert store.pending_count() == 1
+        assert store.pending() == [work]
 
-    event = compaction_event(
-        tmp_path,
-        trigger="anthropic",
-        event_id="evt-7",
-        now=datetime(2026, 11, 1, 2, 17, 5, tzinfo=UTC),
-    )
-
-    assert event.kind == "context_compacted"
-    assert event.dedupe_key == "context_compacted:evt-7"
-    controller_prompt = ControllerEvent(
-        kind=event.kind, dedupe_key=event.dedupe_key, payload=event.payload,
-    ).to_prompt()
-    assert event.to_inbox_message() == controller_prompt
-    assert "compacted at 2026-11-01T02:17:05Z (anthropic)" in controller_prompt
-    assert "saved with `update_research_state` at 2026-11-01T02:03:00Z" in controller_prompt
-    assert render_research_state(saved).strip() in controller_prompt
-    assert "#185" in controller_prompt and "run-8b7803d1" in controller_prompt
-
-
-def test_compaction_without_a_saved_state_asks_for_one(tmp_path: Path):
-    event = compaction_event(tmp_path, trigger="condenser", event_id="evt-8")
-
-    prompt = event.to_inbox_message()
-
-    assert event.payload["research_state"] is None
-    assert "No research state has been saved yet" in prompt
-    assert "`update_research_state`" in prompt
-    assert "(condenser)" in prompt
+    path = tmp_path / "inbox.db"
+    with PersistentInbox(path) as inbox:
+        inbox.enqueue("advisor", work.dedupe_key, "fresh instruction")
+        inbox.enqueue("advisor", notice.dedupe_key, "stale rule")
+        turn = inbox.next_turn("advisor", "continue")
+        for message in turn.messages[:-1]:
+            inbox.record_delivered(message.delivery_id, message.body)
+    with PersistentInbox(path) as inbox:
+        resumed = inbox.turn(turn.turn_id)
+        assert resumed.state is DeliveryState.DELIVERED
+        assert resumed.event_keys == (work.dedupe_key,)
 
 
-def test_compacted_state_is_delivered_at_the_next_safe_boundary():
-    assert STEERING_PRIORITIES["context_compacted"] == QUEUE_PRIORITY
+def test_context_recovery_does_not_copy_a_previously_delivered_state_snapshot():
+    with PersistentInbox() as inbox:
+        inbox.enqueue("advisor", "context_compacted:old", "stale rule")
+        inbox.enqueue("advisor", "issue:1", "fresh instruction")
+        turn = inbox.next_turn("advisor", "continue")
+        for message in turn.messages:
+            inbox.record_delivered(message.delivery_id, message.body)
+        recovered = inbox.reset_turn(turn.turn_id, "recover")
+        assert recovered.event_keys == ("issue:1",)
 
 
-@pytest.mark.parametrize(
-    ("event", "trigger"),
-    [
-        (compaction_action(), "anthropic"),
-        (
-            Condensation(forgotten_event_ids=set(), llm_response_id="response-2"),
-            "condenser",
-        ),
-    ],
-    ids=["anthropic-block", "condenser"],
-)
-def test_runner_queues_the_state_for_the_advisor_after_a_compaction(
-    tmp_path: Path, event, trigger,
+def test_compaction_is_logged_without_sending_the_saved_state(
+    tmp_path, monkeypatch, capsys
 ):
-    config = runtime_config(tmp_path, role="advisor")
-    save_research_state(research_state_path(config.state_dir), content())
-
-    assert runner.announce_compaction(config, event) is True
-
-    with LocalEventStore(runner.local_event_db_path(config)) as store:
-        pending = store.pending()
-    assert [item.kind for item in pending] == ["context_compacted"]
-    assert pending[0].payload["trigger"] == trigger
-    assert pending[0].payload["research_state"]["current_best"][0]["identifiers"]["pr"] == "#185"
-
-
-@pytest.mark.parametrize(
-    ("updates", "event"),
-    [
-        ({}, None),
-        ({"role": "student"}, "compaction"),
-        ({"child": True}, "compaction"),
-    ],
-    ids=["ordinary-action", "student", "child"],
-)
-def test_runner_ignores_ordinary_events_and_other_roles(tmp_path: Path, updates, event):
-    config = runtime_config(tmp_path, **updates)
-    ordinary = compaction_action().model_copy(update={"anthropic_compaction_blocks": []})
-
-    assert runner.announce_compaction(
-        config, compaction_action() if event else ordinary,
-    ) is False
-    assert not runner.local_event_db_path(config).exists()
-
-
-def test_conversation_callback_announces_compactions(tmp_path, monkeypatch):
-    """The observer the runner installs is the hook, not a separate thread."""
-
     captured = {}
+    monkeypatch.setenv("SENPAI_OPENHANDS_STATE_DIR", "/old/state")
 
     class FakeConversation:
         def __init__(self, **kwargs):
             self.id = kwargs["conversation_id"]
             captured["callbacks"] = kwargs["callbacks"]
+            captured["state_dir"] = os.environ["SENPAI_OPENHANDS_STATE_DIR"]
             self.state = SimpleNamespace(
                 execution_status=ConversationExecutionStatus.IDLE,
                 view=SimpleNamespace(events=[]),
@@ -246,22 +203,48 @@ def test_conversation_callback_announces_compactions(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.ConversationState, "get_unmatched_actions", lambda _events: [])
     isolate_agent_discovery(monkeypatch, runner)
     config = runtime_config(tmp_path, role="advisor")
-    save_research_state(research_state_path(config.state_dir), content())
+    path = research_state_path(config.state_dir)
+    save_research_state(path, content())
 
     assert runner.run_openhands("advise", config) == 0
 
+    assert captured["state_dir"] == str(config.state_dir)
     callback = captured["callbacks"][0]
     compaction = compaction_action("evt-9")
     callback(compaction)
+    callback(compaction.model_copy(update={"anthropic_compaction_blocks": []}))
+    message = MessageEvent(
+        source="agent",
+        llm_message=Message(
+            role="assistant",
+            content=[TextContent(text="Done")],
+            anthropic_compaction_blocks=[
+                AnthropicCompactionBlock(content="private summary")
+            ],
+        ),
+        llm_response_id="response-3",
+    )
+    condensation = Condensation(forgotten_event_ids=set(), llm_response_id="response-2")
+    responses = ResponsesCompactionEvent(llm_response_id="resp_4", item_id="cmp_4")
+    for event in (message, condensation, responses):
+        callback(event)
+    captured_log = capsys.readouterr()
+    assert captured_log.err.count("OPENHANDS_COMPACTION") == 4
+    assert "trigger=openai" in captured_log.err
+    assert "item_id=cmp_4" in captured_log.err
+    assert captured_log.err.count("trigger=anthropic") == 2
+    assert "private summary" not in captured_log.err + captured_log.out
+    assert "trigger=condenser" in captured_log.err
+    assert "run-8b7803d1" not in captured_log.err + captured_log.out
     with LocalEventStore(runner.local_event_db_path(config)) as store:
-        pending = store.pending()
-    assert [item.dedupe_key for item in pending] == [
-        f"context_compacted:{compaction.id}"
-    ]
-    assert pending[0].payload["research_state"]["updated_at"]
+        assert store.pending() == []
+        for event in (compaction, message, condensation, responses):
+            assert store.get(f"context_compacted:{event.id}") is None
+    assert "run-8b7803d1" in path.read_text()
 
 
 def test_compaction_summary_keeps_identifiers_and_drops_procedural_reminders():
+    assert "re-sends" not in COMPACTION_SUMMARY_PROMPT
     assert "exact identifier" in COMPACTION_SUMMARY_PROMPT
     assert "every decision with its reason" in COMPACTION_SUMMARY_PROMPT
     assert "open questions" in COMPACTION_SUMMARY_PROMPT
