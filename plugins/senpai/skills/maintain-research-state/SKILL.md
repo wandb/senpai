@@ -17,6 +17,10 @@ Use the immutable `program.md` snapshot embedded in your system prompt. It defin
 target-specific objectives, metrics, constraints, protected files, and any
 baseline or research-log format.
 
+Use `update_research_state` to save a local snapshot of active work. Search
+`$SENPAI_OPENHANDS_STATE_DIR/research-state.json` with `grep` when you need
+details. Keep this file outside the target repository.
+
 Maintain these advisor-owned artifacts:
 
 - Keep `research/CURRENT_RESEARCH_STATE.md` as a living, pruned view of the

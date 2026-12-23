@@ -108,12 +108,15 @@ class LocalEventStore:
             return cursor.rowcount == 1
 
     def pending(self) -> list[LocalEvent]:
+        """Skip obsolete research snapshots queued by older runners."""
+
         with self._lock:
             rows = self._connection.execute(
                 """
                 SELECT event_json
                 FROM advisor_events
                 WHERE acknowledged = 0
+                  AND dedupe_key NOT GLOB 'context_compacted:*'
                 ORDER BY rowid
                 """
             ).fetchall()
@@ -126,6 +129,7 @@ class LocalEventStore:
                 SELECT COUNT(*)
                 FROM advisor_events
                 WHERE acknowledged = 0
+                  AND dedupe_key NOT GLOB 'context_compacted:*'
                 """
             ).fetchone()
         return int(row[0])

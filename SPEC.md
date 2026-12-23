@@ -461,17 +461,18 @@ SDK upgrades must retain the executable plugin-isolation test.
 
 The SDK and tools use the same immutable revision of
 [`morganmcg1/software-agent-sdk`](https://github.com/morganmcg1/software-agent-sdk)
-and are based on OpenHands SDK 1.58.2. The dependency declarations, `uv.lock`,
+and are based on OpenHands SDK 1.73.1. The dependency declarations, `uv.lock`,
 and runtime CI pin that revision so tests and image builds use the same fork
 code.
 
-`prompt_cache_configuration()` sets:
+Senpai configures the prompt cache by provider.
 
-- Anthropic: `prompt_cache_ttl="1h"`;
-- GPT-5.6: one explicit cache breakpoint on the stable system block,
-  `prompt_cache_options.mode="explicit"`, and a 30-minute TTL;
-- older compatible OpenAI models: `prompt_cache_retention="24h"`; and
-- other providers: no provider-specific cache option.
+- Anthropic uses `prompt_cache_ttl="1h"`.
+- GPT-5.6, GPT-6 Astra and GPT-6.3 Astra use one explicit cache breakpoint
+  on the stable system block, `prompt_cache_options.mode="explicit"`, and
+  a 30-minute TTL.
+- Older compatible OpenAI models use `prompt_cache_retention="24h"`.
+- Other providers receive no provider-specific cache option.
 
 The fork emits an Anthropic cache-control `ttl` only when explicit Anthropic
 caching is active. Its tests prove the five-minute wire form remains unchanged,
@@ -486,21 +487,34 @@ every process restart, passed as `previous_response_id`, and paired only with
 inputs created after that response. System instructions and tools remain
 explicit on every request.
 
-Stored Responses and Anthropic compaction chains serialize incoming messages
-while an asynchronous model request runs. This keeps unsent messages after the
-persisted response boundary, so the next request includes them. Other modes
-retain upstream OpenHands' ability to receive messages during model requests.
+During a stored Responses or Anthropic compaction request, OpenHands queues
+incoming messages until it saves the response. This order ensures that the
+next request includes every queued message, even when a message arrives on
+the final iteration.
 
 Senpai sets `reasoning_context="all_turns"` and `reasoning_summary="auto"` so
 supported models can reuse server-side private reasoning and return the most
 detailed available summary. The standalone runner and launcher default to
-Claude Opus 5.5 at `xhigh` for advisors and `high` for students. Explicit
-GPT-5.6 profiles also accept `max`, which uses API `max` effort with Responses
-`reasoning.mode: pro`. Automatic OpenAI compaction starts at
-the conversation's token trigger, described below, which defaults to
+Claude Opus 5.5 at `xhigh` for advisors and `high` for students. GPT-5.6 and
+GPT-6 Astra use `reasoning.mode: pro` at `max` effort. GPT-6.3 Astra sends
+`reasoning.effort: max` without a mode override. Both Astra profiles reject
+`none`.
+
+Senpai sets a 128,000-token output budget for both Astra models, GPT-5.6,
+GPT-5.6 Sol, Opus 4.8, Opus 5, Opus 5.5, Sonnet 5, Fable 5 and Fable 5.1.
+OpenHands otherwise caps the inferred budget at 16,384 tokens.
+
+OpenAI compacts at the conversation's token trigger, which defaults to
 600,000 rendered tokens. The OpenHands condenser is disabled for that provider
 chain, but its complete local event log remains durable and is used to recover
 the latest response ID after restart.
+
+Each OpenAI compaction item produces a `ResponsesCompactionEvent` with the
+provider item ID and response ID. The event carries no encrypted content
+and stays out of the model's input. The stored response chain carries the
+compacted context forward. The advisor can search its latest saved
+`$SENPAI_OPENHANDS_STATE_DIR/research-state.json` on demand. A compaction
+does not enqueue a message or reload this file for any provider.
 
 Claude Opus 5.5, Fable 5.1, Fable 5, Opus 5, and Sonnet 5 profiles pass `max`
 through as provider-native `output_config.effort: max` with adaptive thinking. Senpai
@@ -515,8 +529,8 @@ count after provider rendering; Senpai does not load a local tokenizer. This
 trigger is not a context-size cap. LiteLLM's normalized `prompt_tokens` can
 exceed it because that field sums the compaction and post-compaction sampling
 iterations; diagnose compaction from the raw iteration usage and returned
-compaction block. Senpai leaves Anthropic's compaction instructions unset so
-the provider uses its model-specific native prompt. The local condenser is
+compaction block. Senpai supplies `COMPACTION_SUMMARY_PROMPT` to preserve identifiers,
+results, decisions, and pending work. The local condenser is
 disabled for these conversations.
 Other providers retain the high-quality OpenHands condenser. Senpai sizes it
 from the launch configuration: it compacts when the counted input exceeds
@@ -526,7 +540,7 @@ default. The view holds only LLM-convertible events, so hook executions do not
 count. Each condensation keeps the first four events and the most recent
 events that fit in half of whichever limit fired, the event window or the
 token cap. The same settings apply to agents built from markdown definitions,
-replacing the SDK's 80-event default.
+replacing the SDK's 240-event default.
 
 Each conversation has one token trigger and one event trigger. The advisor's
 and each student's own conversation use `advisor_compaction_trigger_tokens`

@@ -117,6 +117,7 @@ def test_runtime_loads_explicit_assets_without_ambient_plugins(
     assert run_openhands("Inspect the project", config) == 0
 
     agent = captured["agent"]
+    assert {"FinishTool", "ThinkTool"} <= set(agent.include_default_tools)
     skills = {skill.name for skill in agent.agent_context.skills}
     assert {"research-check", "exa-search", "wandb-primary"} <= skills
     assert "ambient-only" not in skills
@@ -1422,7 +1423,7 @@ def test_conversation_and_credentials_are_cleaned_up_after_failures(
     monkeypatch.setattr(runner, "configure_delegation", delegation.append)
     requests = []
 
-    def request(client, _path, _options, *, headers=None):
+    def request(client, _path, _options, **_transport):
         requests.append(client.headers["x-api-key"])
         return {"results": []}
 

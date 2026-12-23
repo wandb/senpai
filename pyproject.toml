@@ -21,11 +21,11 @@ dependencies = [
     "wandb>=0.31.0",
     "weave>=0.54.0,<0.55",
     "weave-openhands @ git+https://github.com/morganmcg1/weave-openhands.git@bdc58d4190c3df064fc3fe173de76c510bf15abf",
-    "litellm>=1.102.1",
+    "litellm>=1.108.3",
     "tqdm",
     "matplotlib",
-    "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@e899135f98444f7bfe08441311a6f5e565d97b39#subdirectory=openhands-sdk",
-    "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@e899135f98444f7bfe08441311a6f5e565d97b39#subdirectory=openhands-tools",
+    "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@29b8a6770f790c498c66719991845fd4b7802c46#subdirectory=openhands-sdk",
+    "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@29b8a6770f790c498c66719991845fd4b7802c46#subdirectory=openhands-tools",
     "psutil",
     "exa-py>=2.22.2",
 ]
@@ -42,7 +42,7 @@ environments = [
     "sys_platform == 'linux'",
     "sys_platform == 'darwin'",
 ]
-exclude-newer = "2026-09-27T00:00:00Z"
+exclude-newer = "2026-12-16T00:00:00Z"
 override-dependencies = [
     "weave>=0.54.0,<0.55", # weave-openhands still declares weave<0.54
 ]
@@ -64,28 +64,6 @@ constraint-dependencies = [
     "setuptools>=84.1.0", # GHSA-xmj3-9gf7-h52w
     "urllib3>=2.8.0", # GHSA-8988-9cw3-xx77, GHSA-gh4c-6fx4-qh6g, GHSA-vxq7-64xx-v4gw
 ]
-
-[tool.uv.exclude-newer-package]
-certifi = "2026-10-21T00:00:00Z" # openhands-sdk 1.58.2 requires the eMudhra CA distrust fix (GHSA-6q48-6c7w-9gw2)
-# Latest wandb and weave releases.
-cwevals = "2026-10-24T00:00:00Z"
-wandb = "2026-10-24T00:00:00Z"
-weave = "2026-10-24T00:00:00Z"
-# Security fixes released after the global cutoff; see constraint-dependencies.
-aiohttp = "2026-10-22T00:00:00Z"
-fastmcp = "2026-10-22T00:00:00Z"
-fastmcp-slim = "2026-10-22T00:00:00Z"
-filelock = "2026-10-22T00:00:00Z"
-oauthlib = "2026-10-22T00:00:00Z"
-opentelemetry-api = "2026-10-22T00:00:00Z"
-opentelemetry-exporter-otlp-proto-common = "2026-10-22T00:00:00Z"
-opentelemetry-exporter-otlp-proto-http = "2026-10-22T00:00:00Z"
-opentelemetry-proto = "2026-10-22T00:00:00Z"
-opentelemetry-sdk = "2026-10-22T00:00:00Z"
-opentelemetry-semantic-conventions = "2026-10-22T00:00:00Z"
-pillow = "2026-10-22T00:00:00Z"
-pypdf = "2026-10-22T00:00:00Z"
-setuptools = "2026-10-22T00:00:00Z"
 
 [project.optional-dependencies]
 dev = [

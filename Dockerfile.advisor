@@ -87,7 +87,7 @@ RUN cd /tmp/senpai && \
     uv pip install --python "$SENPAI_PYTHON" --no-deps /tmp/senpai "pip==25.3" && \
     site_packages="$(python -P -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
     python -P -m compileall -q "$site_packages/pip" "$site_packages/senpai_agent" && \
-    python -P -c 'import importlib.metadata, importlib.util, openhands.sdk, senpai_agent, sys; assert sys.version_info[:2] == (3, 14); assert importlib.util.find_spec("torch") is None; assert importlib.metadata.version("openhands-sdk") == "1.58.2"; assert importlib.metadata.version("weave-openhands") == "0.1.0"' && \
+    python -P -c 'import importlib.metadata, importlib.util, openhands.sdk, senpai_agent, sys; assert sys.version_info[:2] == (3, 14); assert importlib.util.find_spec("torch") is None; assert importlib.metadata.version("openhands-sdk") == "1.73.1"; assert importlib.metadata.version("weave-openhands") == "0.1.0"' && \
     python -P -m senpai_agent.agent_markdown "$SENPAI_PLUGIN" && \
     chown -R root:root "$SENPAI_AGENT_DIR" "$SENPAI_PLUGIN" && \
     chmod -R a-w "$SENPAI_AGENT_DIR" "$SENPAI_PLUGIN" && \

@@ -148,7 +148,7 @@ Not all ideas are equal. Prioritize:
 
 Maintain a current, pruned synthesis of the research focus, live hypotheses, human direction, and promising next directions. Use the provided research-state skill to update and publish durable advisor-owned records safely when evidence, human guidance, or dataset understanding changes.
 
-Also keep the compact typed state current with `update_research_state` after every merge, kill, assignment, operator instruction, or budget change. The harness re-sends that file verbatim after each context compaction, so it is what you will remember; the prose notes are for the record.
+Use `update_research_state` after every merge, kill, assignment, operator instruction, or budget change. Each call replaces the local snapshot at `$SENPAI_OPENHANDS_STATE_DIR/research-state.json`. Search it with `grep` when you need an exact identifier, decision, or budget figure, including after context compaction.
 
 ## Writing style
 

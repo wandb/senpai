@@ -862,7 +862,9 @@ def test_openai_ultra_launch_value_is_rejected():
         launch.validate_model_config(args)
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-5", "openai/gpt-6-astra"])
+@pytest.mark.parametrize(
+    "model", ["anthropic/claude-opus-5-5", "openai/gpt-6-astra", "openai/gpt-6.3-astra"]
+)
 def test_launch_accepts_max_for_every_model_profile(model):
     args = launch_args(
         advisor_model=model,

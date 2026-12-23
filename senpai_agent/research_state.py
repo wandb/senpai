@@ -2,14 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-PackageName: senpai
 
-"""Compact research state the harness keeps and re-sends after each compaction.
-
-The advisor's prose notes live in the target repository and run to many
-kilobytes; after a context compaction the advisor re-read them with greps.
-This file is small, typed and machine-readable: the advisor replaces it with
-`update_research_state`, and the runner queues its content as a
-`context_compacted` event whenever the model's context is compacted.
-"""
+"""The advisor saves a bounded, searchable snapshot of current research."""
 
 from __future__ import annotations
 
@@ -29,8 +22,6 @@ from openhands.sdk.tool import (
     ToolExecutor,
 )
 from pydantic import BaseModel, ConfigDict, Field
-
-from senpai_agent.local_events import LocalEvent
 
 RESEARCH_STATE_FILENAME = "research-state.json"
 MAX_RESEARCH_STATE_BYTES = 16_000
@@ -141,38 +132,8 @@ def save_research_state(
     return state
 
 
-def load_research_state(path: Path) -> ResearchState | None:
-    if not path.is_file():
-        return None
-    return ResearchState.model_validate_json(path.read_text(encoding="utf-8"))
-
-
-def compaction_event(
-    state_dir: str | Path,
-    *,
-    trigger: str,
-    event_id: str,
-    now: datetime | None = None,
-) -> LocalEvent:
-    """The durable notice that re-sends the saved state after a compaction."""
-
-    moment = (now or datetime.now(UTC)).astimezone(UTC)
-    state = load_research_state(research_state_path(state_dir))
-    return LocalEvent(
-        kind="context_compacted",
-        dedupe_key=f"context_compacted:{event_id}",
-        payload={
-            "compacted_at": moment.strftime(_TIME_FORMAT),
-            "trigger": trigger,
-            "research_state": (
-                state.model_dump(mode="json") if state is not None else None
-            ),
-        },
-    )
-
-
 class UpdateResearchStateAction(Action):
-    """Replace the harness-kept research state with a complete current snapshot."""
+    """Replace the research state file with a complete current snapshot."""
 
     state: ResearchStateContent = Field(
         description=(
@@ -218,17 +179,17 @@ class UpdateResearchStateTool(
     def create(
         cls, conv_state=None, *, state_dir: str | Path
     ) -> Sequence[ToolDefinition]:
+        path = research_state_path(state_dir)
         return [
             cls(
                 description=(
-                    "Replace the compact research state the harness keeps for you: "
-                    "current best with identifiers, lanes in flight with owners, "
-                    "deadlines and kill criteria, bars, budget used and remaining, "
-                    "standing operator rules, open questions and recent decisions. "
-                    "The harness re-sends this file verbatim after every context "
-                    "compaction, so it is what you will remember. Update it after "
-                    "every merge, kill, assignment, operator instruction or budget "
-                    f"change; keep it under {MAX_RESEARCH_STATE_BYTES} bytes."
+                    f"Replace your research snapshot at {path}. "
+                    "Search the file with grep when you need exact details. "
+                    "Include the current best results and identifiers, active lanes "
+                    "with owners, deadlines and kill criteria, bars, budget used "
+                    "and remaining, operator rules, open questions and recent decisions. "
+                    "Update it after every merge, kill, assignment, operator instruction "
+                    f"or budget change. Keep it under {MAX_RESEARCH_STATE_BYTES} bytes."
                 ),
                 action_type=UpdateResearchStateAction,
                 observation_type=ResearchStateObservation,
@@ -239,8 +200,6 @@ class UpdateResearchStateTool(
                     idempotentHint=True,
                     openWorldHint=False,
                 ),
-                executor=_UpdateResearchStateExecutor(
-                    research_state_path(Path(state_dir))
-                ),
+                executor=_UpdateResearchStateExecutor(path),
             )
         ]

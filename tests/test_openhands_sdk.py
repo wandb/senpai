@@ -46,7 +46,7 @@ CUSTOM_OPENAI_ENDPOINT = CustomOpenAIEndpoint(
 def test_openhands_fork_revision_is_consistent_across_install_paths():
     package_names = {"openhands-sdk", "openhands-tools"}
     fork_url = "git+https://github.com/morganmcg1/software-agent-sdk.git"
-    fork_revision = "e899135f98444f7bfe08441311a6f5e565d97b39"
+    fork_revision = "29b8a6770f790c498c66719991845fd4b7802c46"
     expected_requirements = {
         f"{name} @ {fork_url}@{fork_revision}#subdirectory={name}"
         for name in package_names
@@ -137,6 +137,7 @@ def test_supported_reasoning_effort_is_preserved(
         ("max", "openai/gpt-5.4"),
         ("max", "openai/gpt-5.60"),
         ("none", "openai/gpt-6-astra"),
+        ("none", "openai/gpt-6.3-astra"),
         ("medium", "wandb/zai-org/GLM-5.2"),
         ("extreme", "openai/gpt-5.6-sol"),
         ("ultra", "openai/gpt-5.6-sol"),
@@ -205,8 +206,12 @@ def test_openai_response_configuration_is_accepted_by_the_pinned_sdk():
 
 @pytest.mark.parametrize(
     ("model", "effort"),
-    [("openai/gpt-5.6-sol", "max")]
-    + [("openai/gpt-6-astra", effort) for effort in ("low", "medium", "high", "xhigh", "max")],
+    [("openai/gpt-5.6-sol", "max"), ("openai/gpt-5.6", "max")]
+    + [
+        (model, effort)
+        for model in ("openai/gpt-6-astra", "openai/gpt-6.3-astra")
+        for effort in ("low", "medium", "high", "xhigh", "max")
+    ],
 )
 def test_openai_reasoning_effort_reaches_the_provider_request(model, effort):
     llm = LLM(
@@ -219,9 +224,12 @@ def test_openai_reasoning_effort_reaches_the_provider_request(model, effort):
             compaction_trigger_tokens=TEST_COMPACTION_TRIGGER_TOKENS,
         ),
     )
-    _instructions, _inputs, _tools, call_kwargs, _telemetry = (
+    _instructions, inputs, _tools, call_kwargs, _telemetry = (
         llm._prepare_responses_params(
-            [Message(role="user", content=[TextContent(text="Investigate")])],
+            [
+                Message(role="system", content=[TextContent(text="Research")]),
+                Message(role="user", content=[TextContent(text="Investigate")]),
+            ],
             tools=None,
             include=None,
             store=None,
@@ -236,38 +244,41 @@ def test_openai_reasoning_effort_reaches_the_provider_request(model, effort):
 
     assert llm.uses_responses_api()
     assert llm.reasoning_effort == effort
+    assert wire_request["store"] is True
+    expects_pro = effort == "max" and model != "openai/gpt-6.3-astra"
     assert wire_request["reasoning"] == {
         "effort": effort,
         "summary": "auto",
         "context": "all_turns",
-        **({"mode": "pro"} if effort == "max" else {}),
+        **({"mode": "pro"} if expects_pro else {}),
     }
     assert wire_request["context_management"] == [
         {"type": "compaction", "compact_threshold": TEST_COMPACTION_TRIGGER_TOKENS}
     ]
     assert wire_request["prompt_cache_options"] == {"mode": "explicit", "ttl": "30m"}
+    assert inputs[0]["content"][0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
     assert not {"temperature", "top_p", "logprobs", "top_logprobs", "prompt_cache_retention"} & wire_request.keys()
     assert "message.output_text.logprobs" not in wire_request.get("include", [])
-    if model == "openai/gpt-6-astra":
+    assert wire_request["max_output_tokens"] == 128_000
+    if model in {"openai/gpt-6-astra", "openai/gpt-6.3-astra"}:
         assert llm.vision_is_active()
         assert llm.effective_max_input_tokens == 922_000
-        assert wire_request["max_output_tokens"] == 128_000
 
 
 @pytest.mark.parametrize(
-    ("parent_effort", "override", "expected_effort", "expects_pro"),
+    ("model", "parent_effort", "override", "expects_pro"),
     [
-        ("xhigh", "max", "max", True),
-        ("max", "xhigh", "xhigh", False),
+        ("openai/gpt-5.6-sol", "xhigh", "max", True),
+        ("openai/gpt-5.6-sol", "max", "xhigh", False),
+        ("openai/gpt-6.3-astra", "xhigh", "max", False),
     ],
 )
 def test_file_agent_reasoning_override_replaces_the_parent_request_profile(
+    model,
     parent_effort,
     override,
-    expected_effort,
     expects_pro,
 ):
-    model = "openai/gpt-5.6-sol"
     parent = LLM(
         model=model,
         api_key=SecretStr("test-key"),
@@ -283,7 +294,7 @@ def test_file_agent_reasoning_override_replaces_the_parent_request_profile(
         parent.model_copy(update={"reasoning_effort": override})
     )
 
-    assert configured.reasoning_effort == expected_effort
+    assert configured.reasoning_effort == override
     assert ("reasoning" in configured.litellm_extra_body) is expects_pro
     assert configured.litellm_extra_body["prompt_cache_options"] == {
         "mode": "explicit",
@@ -295,6 +306,7 @@ def test_file_agent_reasoning_override_replaces_the_parent_request_profile(
     "model",
     [
         "anthropic/claude-opus-5-5",
+        "anthropic/claude-fable-5",
         "anthropic/claude-fable-5-1",
         "anthropic/claude-opus-5",
         "anthropic/claude-sonnet-5",
@@ -324,6 +336,7 @@ def test_anthropic_max_uses_provider_native_effort(model):
 
     assert llm.reasoning_effort == "max"
     assert call_kwargs["reasoning_effort"] == "max"
+    assert llm.effective_max_output_tokens == 128_000
     assert "reasoning" not in (llm.litellm_extra_body or {})
     assert "reasoning" not in call_kwargs.get("extra_body", {})
 
