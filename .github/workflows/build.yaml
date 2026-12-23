@@ -46,8 +46,11 @@ jobs:
           # validated by the advisor build and skips the student build.
           build=true
           if [ "$EVENT_NAME" = pull_request ] && [ "$ROLE" = student ]; then
-            changed=$(gh api --paginate "$PULL_REQUEST_FILES" --jq '.[].filename')
-            grep -qE "$IMAGE_INPUTS" <<< "$changed" || build=false
+            if changed=$(gh api --paginate "$PULL_REQUEST_FILES" --jq '.[].filename'); then
+              grep -qE "$IMAGE_INPUTS" <<< "$changed" || build=false
+            else
+              echo "::warning::Cannot list changed files. Building the image."
+            fi
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
@@ -121,8 +124,11 @@ jobs:
           # request that leaves its own inputs alone is covered by that build.
           build=true
           if [ "$EVENT_NAME" = pull_request ]; then
-            changed=$(gh api --paginate "$PULL_REQUEST_FILES" --jq '.[].filename')
-            grep -qE "$IMAGE_INPUTS" <<< "$changed" || build=false
+            if changed=$(gh api --paginate "$PULL_REQUEST_FILES" --jq '.[].filename'); then
+              grep -qE "$IMAGE_INPUTS" <<< "$changed" || build=false
+            else
+              echo "::warning::Cannot list changed files. Building the image."
+            fi
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
 

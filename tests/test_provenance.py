@@ -800,6 +800,11 @@ def test_a_declared_non_zero_exit_leaves_the_wandb_state_to_wandb(case):
     assert lookup.calls == [("acme", "cfd", "cd34ef56")]
 
 
+def unknown_commit_prefix(head: str) -> str:
+    # The validator ignores all-letter words and all-digit numbers.
+    return head[:6] + ("1e" if head[6:8] == "0f" else "0f")
+
+
 def test_unlabelled_hex_tokens_must_match_a_source_when_tool_output_is_known(case):
     provenance, lookup, head = case
     write_record(provenance.training_dir, state=TrainingState.FINISHED, run_ids=("0123456789abcdef",))
@@ -812,8 +817,7 @@ def test_unlabelled_hex_tokens_must_match_a_source_when_tool_output_is_known(cas
     # Words spelt in hex letters and numbers are not identifiers.
     provenance.check_text("defaced and deadbeef bytes at 20261103", source="comment", observed=index)
 
-    # A commit prefix with an invented eighth character matches nothing.
-    invented = head[:7] + ("f" if head[7] != "f" else "e")
+    invented = unknown_commit_prefix(head)
     with pytest.raises(ProvenanceError, match=f"^'{invented}'.*has no label and matches no commit.*label them"):
         provenance.check_text(f"{invented} is the candidate", source="comment", observed=index)
     assert lookup.calls == []
@@ -822,7 +826,7 @@ def test_unlabelled_hex_tokens_must_match_a_source_when_tool_output_is_known(cas
 def test_without_tool_output_only_a_full_unlabelled_sha_is_checked(case):
     provenance, lookup, head = case
 
-    provenance.check_text(f"{head[:7] + 'f'} is the candidate", source="comment")
+    provenance.check_text(f"{unknown_commit_prefix(head)} is the candidate", source="comment")
     with pytest.raises(ProvenanceError, match=f"^commit '{'0' * 40}'.*does not resolve"):
         provenance.check_text(f"see {'0' * 40}", source="comment")
     assert lookup.calls == []
@@ -858,7 +862,7 @@ def test_every_refusal_names_its_class_and_fix(case):
         f"digest {CORRUPTED}": ("digest '", "sha256sum"),
         f"blob {BLOB}": ("blob id '", "hash-object"),
         "training 0123abcd finished": ("training id '0123abcd'", "training_id"),
-        f"{head[:7] + 'f'} is the candidate": ("has no label", "label them"),
+        f"{unknown_commit_prefix(head)} is the candidate": ("has no label", "label them"),
     }
     for text, (klass, fix) in cases.items():
         with pytest.raises(ProvenanceError) as error:
