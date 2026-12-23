@@ -278,6 +278,7 @@ CODE_CHANGES = ["senpai_agent/controller.py", "plugins/senpai/SKILL.md", "Docker
         ("build", "student", "workflow_dispatch", [], True),
         ("build", "advisor", "pull_request", CODE_CHANGES, True),
         ("build", "student", "pull_request", CODE_CHANGES, False),
+        ("build", "student", "pull_request", None, True),
         ("build", "student", "pull_request", ["Dockerfile.student"], True),
         ("build", "student", "pull_request", ["Dockerfile.student-on-base"], False),
         ("build", "student", "pull_request", ["uv.lock"], True),
@@ -286,17 +287,18 @@ CODE_CHANGES = ["senpai_agent/controller.py", "plugins/senpai/SKILL.md", "Docker
         ("build", "student", "pull_request", [".github/workflows/build.yaml"], True),
         ("build-student-on-base", None, "push", [], True),
         ("build-student-on-base", None, "pull_request", CODE_CHANGES, False),
+        ("build-student-on-base", None, "pull_request", None, True),
         ("build-student-on-base", None, "pull_request", ["Dockerfile.student"], False),
         ("build-student-on-base", None, "pull_request", ["Dockerfile.student-on-base"], True),
         ("build-student-on-base", None, "pull_request", ["uv.lock"], True),
     ],
 )
-def test_a_pull_request_builds_a_student_image_only_when_its_inputs_change(
+def test_student_images_skip_only_when_the_file_list_rules_out_input_changes(
     tmp_path: Path,
     job: str,
     role: str | None,
     event: str,
-    changed: list[str],
+    changed: list[str] | None,
     expected: bool,
 ):
     workflow = yaml.safe_load(
@@ -309,10 +311,14 @@ def test_a_pull_request_builds_a_student_image_only_when_its_inputs_change(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
+    response = (
+        "exit 1" if changed is None
+        else f"printf '%s\\n' {' '.join(shlex.quote(name) for name in changed)}"
+    )
     gh.write_text(
         "#!/bin/sh\n"
         'test "$1 $2 $3 $4" = "api --paginate repos/wandb/senpai/pulls/7/files --jq" || exit 9\n'
-        f"printf '%s\\n' {' '.join(shlex.quote(name) for name in changed)}\n"
+        f"{response}\n"
     )
     gh.chmod(0o755)
     output = tmp_path / "output"
