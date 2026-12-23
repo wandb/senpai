@@ -2412,7 +2412,7 @@ wheels = [
 [[package]]
 name = "openhands-sdk"
 version = "1.73.1"
-source = { git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-sdk&rev=29b8a6770f790c498c66719991845fd4b7802c46#29b8a6770f790c498c66719991845fd4b7802c46" }
+source = { git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-sdk&rev=7e275d6676df55b4fa7a3f80785eadf878653151#7e275d6676df55b4fa7a3f80785eadf878653151" }
 dependencies = [
     { name = "agent-client-protocol", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
     { name = "authlib", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
@@ -2438,7 +2438,7 @@ dependencies = [
 [[package]]
 name = "openhands-tools"
 version = "1.73.1"
-source = { git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-tools&rev=29b8a6770f790c498c66719991845fd4b7802c46#29b8a6770f790c498c66719991845fd4b7802c46" }
+source = { git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-tools&rev=7e275d6676df55b4fa7a3f80785eadf878653151#7e275d6676df55b4fa7a3f80785eadf878653151" }
 dependencies = [
     { name = "binaryornot", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
     { name = "browser-use", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
@@ -6075,8 +6075,8 @@ requires-dist = [
     { name = "litellm", specifier = ">=1.108.3" },
     { name = "matplotlib" },
     { name = "numpy" },
-    { name = "openhands-sdk", git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-sdk&rev=29b8a6770f790c498c66719991845fd4b7802c46" },
-    { name = "openhands-tools", git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-tools&rev=29b8a6770f790c498c66719991845fd4b7802c46" },
+    { name = "openhands-sdk", git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-sdk&rev=7e275d6676df55b4fa7a3f80785eadf878653151" },
+    { name = "openhands-tools", git = "https://github.com/morganmcg1/software-agent-sdk.git?subdirectory=openhands-tools&rev=7e275d6676df55b4fa7a3f80785eadf878653151" },
     { name = "pandas" },
     { name = "psutil" },
     { name = "pytest", marker = "extra == 'dev'" },

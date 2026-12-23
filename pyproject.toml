@@ -24,8 +24,8 @@ dependencies = [
     "litellm>=1.108.3",
     "tqdm",
     "matplotlib",
-    "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@29b8a6770f790c498c66719991845fd4b7802c46#subdirectory=openhands-sdk",
-    "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@29b8a6770f790c498c66719991845fd4b7802c46#subdirectory=openhands-tools",
+    "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@7e275d6676df55b4fa7a3f80785eadf878653151#subdirectory=openhands-sdk",
+    "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@7e275d6676df55b4fa7a3f80785eadf878653151#subdirectory=openhands-tools",
     "psutil",
     "exa-py>=2.22.2",
 ]
