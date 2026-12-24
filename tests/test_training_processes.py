@@ -559,3 +559,62 @@ def test_output_capture_failure_cannot_report_success(tmp_path, monkeypatch):
 
     assert result.state is TrainingState.FAILED
     assert result.error_tail == "Training output capture failed (OSError)."
+
+
+def test_bounded_training_requires_a_positive_timeout(tmp_path):
+    assert "timeout_seconds" in TrainingSpec.model_json_schema()["required"]
+    for values in ({}, {"timeout_seconds": None}, {"timeout_seconds": 0}):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            TrainingSpec(argv=["python", "train.py"], cwd=tmp_path, **values)
+
+
+def test_autonomous_training_ignores_legacy_deadlines_but_keeps_supervision(tmp_path):
+    # The controller builds its tool schema once at startup. Run with the same
+    # environment a fresh student receives, isolated from the default schema.
+    subprocess.run(
+        [sys.executable, "-", str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        env={
+            **os.environ,
+            "SENPAI_AUTONOMOUS_TRAINING": "1",
+            "NODES_PER_STUDENT": "1",
+            "SENPAI_TRAINING_IMAGE": "",
+        },
+        text=True,
+        check=True,
+        timeout=60,
+        input="""
+import sys
+from pathlib import Path
+
+from senpai_agent.tools import RunTrainingAction
+from senpai_agent.training import TrainingSpec, TrainingState, TrainingSupervisor
+
+assert "timeout_seconds" not in TrainingSpec.model_json_schema()["required"]
+work = Path(sys.argv[1])
+supervisor = TrainingSupervisor(
+    workspace=work, state_dir=work / "state", terminate_grace_seconds=0.1,
+    log_stall_seconds=0.2,
+)
+def launch(duration, **settings):
+    action = RunTrainingAction(spec={
+        "argv": [sys.executable, "-c", f"import time; time.sleep({duration})"],
+        "cwd": work, **settings,
+    })
+    return supervisor.run_training(action.spec).training_id
+
+try:
+    for settings in ({}, {"timeout_seconds": 1}):
+        supervisor.wake.clear()
+        run_id = launch(1.4, **settings)
+        assert supervisor.wake.wait(5)
+        assert supervisor.get_training_status(run_id).log_stalled_since is not None
+        supervisor.wake.clear()
+        assert supervisor.wake.wait(5)
+        result = supervisor.get_training_status(run_id)
+        assert result.state == TrainingState.FINISHED and result.elapsed_seconds >= 1.4
+    assert supervisor.cancel_training(launch(15)).state == TrainingState.CANCELLED
+finally:
+    supervisor.close()
+""",
+    )

@@ -80,6 +80,7 @@ def render_launch_context(
     gh_history_scope: str,
     students: list[str],
     training_image: str = "",
+    autonomous_training: bool = False,
 ) -> str:
     """Render authoritative runtime and isolation rules."""
 
@@ -99,8 +100,14 @@ def render_launch_context(
                 else "local process in the student pod"
             ),
             "TRAINING_IMAGE": training_image or "default (selected by the target for remote training)",
-            "TIMEOUT_MINUTES": f"{timeout_minutes:g}",
-            "MAX_EPOCHS": str(max_epochs),
+            "RUN_LIMITS": (
+                "The advisor and students choose training and evaluation duration. "
+                "No per-command timeout or fixed epoch ceiling applies. Omit spec.timeout_seconds. "
+                "Respect assignment budgets and any overall campaign deadline."
+                if autonomous_training
+                else f"Hard limits for each training run: `{timeout_minutes:g}` minutes "
+                f"wall-clock and `{max_epochs}` epochs. Do not bypass or extend these limits."
+            ),
             "TAG": tag,
             "ADVISOR_BRANCH": advisor_branch,
             "TARGET_BASE": target_base or "<default>",

@@ -16,6 +16,8 @@ from typing import Any
 from openhands.sdk.tool import Action, ToolDefinition
 from pydantic import ValidationError
 
+from senpai_agent.training import AUTONOMOUS_TRAINING
+
 # One valid payload per action type, keyed by the action class name; a test
 # validates each one against its class so an example cannot rot.
 EXAMPLES: dict[str, dict[str, Any]] = {
@@ -104,7 +106,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "spec": {
             "argv": ["python", "train.py", "--config", "configs/base.yaml"],
             "cwd": "/workspace/senpai/target",
-            "timeout_seconds": 3600,
+            **({} if AUTONOMOUS_TRAINING else {"timeout_seconds": 3600}),
         },
     },
     "GetTrainingStatusAction": {"training_id": "b81440b1-b803-471e-9fe0-6dcabd756b83"},
