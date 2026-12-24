@@ -354,10 +354,17 @@ rendered role and complete system snapshot. The snapshot digest covers the
 components and the exact rendered suffix, so changed wrapper templates also
 invalidate persisted context.
 
-The launcher renders `timeout_minutes` and `max_epochs` into the launch context
-as agent policy. It does not export dedicated timeout or epoch environment
-variables, and the training supervisor has no launch-wide timeout default or
-ceiling. Each training run supplies its own positive `timeout_seconds` value.
+By default, the launcher renders `timeout_minutes` and `max_epochs` as agent
+policy. Each training run supplies a positive `timeout_seconds`. The local
+supervisor enforces that value. The remote executor also enforces a ceiling
+of `SENPAI_MAX_TRAINING_TIMEOUT_SECONDS` derived from `timeout_minutes`.
+
+For local training only, `autonomous_training: true` replaces those limits
+with a policy that lets the advisor and students set the duration and epochs.
+The launcher sets `SENPAI_AUTONOMOUS_TRAINING=1` in the student pod. The
+student can omit `timeout_seconds`. The supervisor ignores legacy timeout
+values. Explicit cancellation, stall notifications, shutdown and operator
+cutoffs still apply. Remote training requires the default policy.
 
 At process startup, the runner verifies the complete system snapshot against
 the digest held by its supervisor or parent. It also checks the configured
@@ -1077,9 +1084,9 @@ a terminal-state monitor bound to the current conversation. `monitor_training`
 is an optional policy upgrade for useful metric gates or staleness detection;
 repeating it replaces the default or previous policy.
 
-Each local run's requested timeout is a total wall-clock ceiling, not merely the
-point at which shutdown begins. TERM is sent early enough that the configured
-grace period ends at the deadline, after which the complete process group is killed.
+By default, each local timeout includes the shutdown grace period. The
+supervisor sends TERM early enough for the grace period to end at the
+deadline. It then kills any remaining members of the process group.
 For local runs, `cancel_training` follows the same process-group cleanup path.
 It does not return until the supervisor has persisted a terminal state. Target
 training code remains responsible for handling SIGTERM and flushing external
