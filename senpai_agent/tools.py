@@ -327,10 +327,16 @@ class MonitorTrainingAction(Action):
 class MonitorTrainingObservation(Observation):
     training_id: str
     conversation_id: str
-    status: Literal["monitoring"] = "monitoring"
+    status: Literal["monitoring", "terminal"] = "monitoring"
 
     @property
     def to_llm_content(self) -> Sequence[TextContent]:
+        if self.status == "terminal":
+            return [
+                TextContent(
+                    text=f"Training {self.training_id} is terminal; no new monitoring policy was registered."
+                )
+            ]
         return [
             TextContent(
                 text=render_prompt(
@@ -568,8 +574,18 @@ class _GetTrainingStatusExecutor(
             else:
                 self._reported_running.pop(action.training_id, None)
             interrupted = interrupted or self._interrupt_generation != generation
-        if not running and not interrupted:
-            self._retire_monitor(action.training_id, conversation)
+        if (
+            not running
+            and not interrupted
+            and self.monitor_store is not None
+            and conversation is not None
+        ):
+            self.monitor_store.complete(
+                action.training_id,
+                state=result.state,
+                exit_code=result.exit_code,
+                delivered_to=conversation.id,
+            )
         observation = TrainingResultObservation.from_result(result, conversation)
         if running:
             stalled = (
@@ -584,20 +600,6 @@ class _GetTrainingStatusExecutor(
                 }
             )
         return observation
-
-    def _retire_monitor(
-        self, training_id: str, conversation: LocalConversation | None
-    ) -> None:
-        """A terminal record delivered here needs no wake turn to deliver it again."""
-
-        if self.monitor_store is None or conversation is None:
-            return
-        for monitor in self.monitor_store.active():
-            if (
-                monitor.training_id == training_id
-                and monitor.conversation_id == conversation.id
-            ):
-                self.monitor_store.complete(training_id)
 
     def interrupt(self) -> None:
         with self._changed:
@@ -652,7 +654,12 @@ class _CancelTrainingExecutor(
                 "cancel_training did not reach a terminal state; "
                 "the training monitor remains active"
             )
-        self.store.complete(action.training_id)
+        self.store.complete(
+            action.training_id,
+            state=result.state,
+            exit_code=result.exit_code,
+            delivered_to=conversation.id,
+        )
         return TrainingResultObservation.from_result(result, conversation)
 
 
@@ -776,11 +783,17 @@ class _MonitorTrainingExecutor(
     ) -> MonitorTrainingObservation:
         if conversation is None:
             raise ValueError("monitor_training requires its student conversation")
-        self.training.get_training_status(action.training_id)
+        result = self.training.get_training_status(action.training_id)
         monitor = self.store.spec(action.training_id)
         if monitor.conversation_id != conversation.id:
             raise PermissionError(
                 "training belongs to a different student conversation"
+            )
+        if result.state is not TrainingState.RUNNING:
+            return MonitorTrainingObservation(
+                training_id=action.training_id,
+                conversation_id=str(conversation.id),
+                status="terminal",
             )
         spec = TrainingMonitorSpec(
             training_id=action.training_id,
@@ -795,6 +808,9 @@ class _MonitorTrainingExecutor(
         return MonitorTrainingObservation(
             training_id=spec.training_id,
             conversation_id=str(spec.conversation_id),
+            status="monitoring"
+            if any(active.training_id == spec.training_id for active in self.store.active())
+            else "terminal",
         )
 
     def close(self) -> None:

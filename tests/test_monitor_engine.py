@@ -455,3 +455,23 @@ def test_stalled_run_is_reported_before_its_next_due_poll_without_sampling(
         assert store.pending_signals() == list(produced)
         assert store.active() == [spec]
         assert engine.poll(NOW + timedelta(seconds=20)) == ()
+
+
+def test_late_metric_read_cannot_emit_under_an_obsolete_stale_timeout(tmp_path: Path):
+    spec = monitor(metric="loss")
+    training = SimpleNamespace(get_training_status=lambda run: result(tmp_path, run))
+    with MonitorStore(tmp_path / "monitors.sqlite3") as store:
+        store.register(spec)
+
+        def change_timeout(*_):
+            store.register(spec.model_copy(update={"stale_after_seconds": 1800}))
+            return MetricSample(value=1, observed_at=NOW)
+
+        engine = TrainingMonitorEngine(
+            store, training, SimpleNamespace(latest=change_timeout)
+        )
+        assert engine.poll(NOW + timedelta(minutes=11)) == ()
+        assert store.pending_events() == ()
+        assert store.spec(spec.training_id).policy_revision == 1
+        (stale,) = engine.poll(NOW + timedelta(minutes=30))
+        assert stale.kind == "metric_stale" and "1800 seconds" in stale.detail

@@ -229,7 +229,8 @@ class StudentConversationSelector:
             if spec.conversation_id == current:
                 continue
             previous = self.registry.key_of(spec.conversation_id)
-            self.monitor_store.reassign(spec.training_id, current)
+            if not self.monitor_store.reassign(spec.training_id, current):
+                continue
             handovers.append(
                 ControllerEvent(
                     kind="training_handover",
