@@ -31,6 +31,7 @@ from senpai_agent.github.workflow import (
     MutationResult,
     WorkflowPreconditionError,
 )
+from senpai_agent.github.workflow.text import role_prefixed_comment
 from senpai_agent.models import _marker_payload, authoritative_marker_line
 from senpai_agent.PROMPTS import SUPERVISOR_REPAIR_PROMPT, render_prompt
 
@@ -126,8 +127,12 @@ def render_request(envelope: SupervisorEnvelope) -> str:
     encoded = _marker_payload(envelope)
     marker = f"{_PREFIX}{_identity(envelope)}:{encoded} -->"
     body = f"{marker}\n\n## Supervisor request: {envelope.request.target}\n\n{envelope.request.task}"
+    role = "advisor" if envelope.requester == "advisor" else "student"
+    body = role_prefixed_comment(body, role, student=envelope.requester)
     if envelope.result is not None:
-        body += f"\n\n## Supervisor result\n\n{envelope.result.repair_summary}"
+        body += "\n\n" + role_prefixed_comment(
+            f"## Supervisor result\n\n{envelope.result.repair_summary}", "supervisor"
+        )
     # Reserve half the Issue body for a result, including JSON escape expansion.
     if len(body) > (65_536 if envelope.result else 32_000):
         raise ValueError("Supervisor request is too large; shorten the task")
@@ -147,16 +152,23 @@ def parse_request(body: str) -> SupervisorEnvelope | None:
 
 
 def _assignment(
-    workflow: GitHubWorkflow, request: SupervisorRequest, advisor_branch: str
+    workflow: GitHubWorkflow,
+    request: SupervisorRequest,
+    advisor_branch: str,
+    *,
+    allow_newer_head: bool = False,
 ):
     if request.assignment is None:
-        return None
+        return None, None
     version = request.assignment
+    head_sha = version.expected_pr_head_sha
+    if allow_newer_head:
+        head_sha = workflow._pull_head_containing(version.pr_number, head_sha)
     pull, assignment = workflow._routed_assignment_at_head(
         version.pr_number,
         assignment_id=version.assignment_id,
         revision_id=version.revision_id,
-        expected_head_sha=version.expected_pr_head_sha,
+        expected_head_sha=head_sha,
         allowed_statuses=frozenset({"status:wip", "status:review"}),
     )
     if pull.base_ref != advisor_branch:
@@ -171,7 +183,7 @@ def _assignment(
         raise WorkflowPreconditionError(
             "Supervisor target does not own this assignment"
         )
-    return assignment
+    return pull, assignment
 
 
 class RequestSupervisorExecutor(
@@ -198,7 +210,7 @@ class RequestSupervisorExecutor(
                 )
         elif action.target != "advisor":
             runtime.require_configured_student(action.target)
-        assignment = _assignment(runtime.workflow, action, runtime.advisor_branch)
+        _, assignment = _assignment(runtime.workflow, action, runtime.advisor_branch)
         if runtime.role == "student" and assignment.student != requester:
             raise PermissionError("a student request must reference its own assignment")
         envelope = SupervisorEnvelope(
@@ -305,7 +317,9 @@ class SupervisorGateway:
         config = self.config
         if request.target != self.recipient:
             raise PermissionError("Supervisor request targets a different pod")
-        assignment = _assignment(self.workflow, request, config.advisor_branch)
+        pull, assignment = _assignment(
+            self.workflow, request, config.advisor_branch, allow_newer_head=True
+        )
         branch = (
             assignment.head_ref if config.role == "student" else config.advisor_branch
         )
@@ -315,11 +329,7 @@ class SupervisorGateway:
             )
         if config.role == "student":
             run_git(
-                config.workspace,
-                "merge-base",
-                "--is-ancestor",
-                request.assignment.expected_pr_head_sha,
-                "HEAD",
+                config.workspace, "merge-base", "--is-ancestor", pull.head_sha, "HEAD"
             )
 
     def prepare(self, envelope: SupervisorEnvelope) -> str:
@@ -386,10 +396,5 @@ class SupervisorGateway:
             not delivered_locally or issue["state"] == "closed"
         ):
             return
-        workflow._update_issue(
-            issue_number,
-            {
-                "body": body,
-                **({"state": "closed"} if delivered_locally else {}),
-            },
-        )
+        closed = {"state": "closed"} if delivered_locally else {}
+        workflow._update_issue(issue_number, {"body": body, **closed})

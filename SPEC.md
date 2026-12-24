@@ -30,7 +30,8 @@ dependencies.
 5. GitHub mutations are typed, preconditioned, convergent on replay, and
    verified against remote state.
 6. The advisor uses one durable conversation UUID. A student uses one UUID per
-   assignment revision, and monitor wakes continue it.
+   assignment revision, and monitor wakes continue it. A new assignment
+   revision takes over active training from the one it supersedes.
 7. Conversation and generated artifact state cannot fall back into the target
    checkout.
 8. Senpai does not prune conversation history.
@@ -61,21 +62,48 @@ Python controller worker
 ```
 
 The worker publishes an atomic lease containing its PID, current phase, hard
-deadline, completed-turn counter, and active LLM request timestamps. A
+deadline, completed-turn counter, and active LLM request timestamps and deadline. A
 non-model-visible heartbeat updates `llm_request_heartbeat_at` while preserving
-the request's original `llm_request_started_at`. It does not add conversation
-events or renew the hard deadline. The supervisor starts exactly one worker.
+the request's original `llm_request_started_at` and `llm_request_deadline`.
+The latter uses the monotonic clock and spans the complete logical request,
+including SDK retries, with `SENPAI_LLM_TIMEOUT_SECONDS` as its total budget.
+The heartbeat does not add conversation events or renew either deadline. Local
+heartbeat publication is not evidence of provider progress. The conversation
+runner checks for a newly active request at least once per second while its
+event loop is responsive. Once it observes expiry, it interrupts and cancels
+the active inference and raises `ModelRequestDeadlineExceeded`. Cancellation
+and conversation cleanup retain the expired lease until cleanup completes. A
+request that completes before the watchdog observes its expiry clears normally;
+the discovery interval is not a strict instantaneous cutoff. Successful cleanup
+allows a controller cooldown without terminating background training or delegated
+children. Cleanup that raises ends the worker rather than starting another inference.
+The supervisor starts exactly one worker.
 A worker crash, clean exit, or expired lease causes descendant cleanup and a
 nonzero supervisor exit. An operator stop returns zero. An external process
 manager owns restart and backoff. The supervisor is independent of OpenHands
 and Kubernetes.
 OpenHands events renew the root turn's lease; its configured timeout measures
 inactivity rather than total elapsed time. Provider, tool, training, and child
-deadlines remain hard.
+deadlines remain hard. Workspace reconciliation renews its lease before each
+Git command for that command's timeout plus 30 seconds, so a slow fetch ends on
+its own timeout with a Git error rather than an expired lease. The two hops of
+an authenticated fetch share one timeout.
 The supervisor serves `/healthz` on all IPv4 interfaces, using port 8080 by
-default. It returns HTTP 200 for a live worker lease and HTTP 503 otherwise.
+default. Both the supervisor and `/healthz` treat an expired phase as unhealthy.
+They allow 60 seconds after the model request deadline for cooperative
+cancellation and cleanup. After that grace, an uncleared request deadline is
+unhealthy even while the phase deadline and heartbeat remain fresh. This backup
+uses the fixed published deadline, so it also covers an unresponsive event loop.
+Old leases without a request deadline retain their phase deadline. The supervisor
+reports `overdue:llm-request` on its next poll after the grace expires and applies
+the existing bounded TERM/KILL cleanup to the worker and its descendants.
+Expiry does not imply instantaneous process termination or remote cancellation.
+The endpoint returns HTTP 200 for a live worker lease and HTTP 503 otherwise.
 Kubernetes startup and liveness probes query this endpoint on fixed port 8080
-without creating a process inside the container. The images have no Docker
+without creating a process inside the container. Because `/healthz` fails only
+after the lease expires, the liveness probe's failure window must exceed the
+supervisor's check interval plus its TERM/KILL grace. The kubelet then restarts
+the container only when the supervisor could not stop the worker itself. The images have no Docker
 `HEALTHCHECK`. Standalone launchers can set `SENPAI_HEALTH_PORT` and configure
 an external monitor with startup grace and retries. After persistent failure,
 the monitor restarts the container or repeats host bootstrap. Restarting the
@@ -276,6 +304,21 @@ bounded fresh-branch recovery and then quarantine. Authenticated human steering
 or a verified `supervisor_recovered` event can reopen quarantine; trusted PR
 feedback remains pending.
 
+The inference-start counters are persisted before the SDK run. A typed request
+deadline uses the controller's transient-provider cooldown but does not refund
+those counters. Retry-After guidance observed during that request survives
+cancellation as an absolute expiry. Cooldown uses the remaining provider delay.
+Completed requests do not carry their retry guidance into later requests.
+Ordinary transient provider errors retain their existing refund behavior. A
+supervisor termination also leaves the counters intact. Retries and restarts
+therefore retain the existing no-progress and recovery limits. Resume first
+reconciles a persisted final response and rejects unmatched tool actions; it
+does not automatically replay those actions.
+Local termination cannot establish whether a provider completed or billed an
+unobserved response. These guarantees require retaining the saved controller
+state across restarts. Kubernetes container restarts preserve `emptyDir` state;
+Pod replacements do not.
+
 ## State and conversations
 
 Advisor state:
@@ -313,10 +356,16 @@ Student state:
 
 `student-conversations.json` maps one `(assignment_id, revision_id)` to one UUID. `started-conversations.json` records the UUIDs that successfully received their initial controller context. A `training_monitor` event carries its original conversation UUID and therefore resumes, rather than replaces, the student conversation.
 
+Routing a `student_assignment` records its revision as the student's current one in `student-conversations-assigned.json`. It also moves every active training monitor that another conversation owns, whether from an earlier revision or from an assignment PR the advisor closed or replaced, to the current revision's conversation, and adds a `training_handover` event naming the run. Only the current revision may launch, and only a run's owner may cancel it or receive its monitor signals, so the run follows the revision that can act on it. A conversation for a superseded assignment revision receives an `assignment_superseded` notice telling it to finish: while its turn is running when the newer assignment appears, and at the start of any later turn, such as one resumed by stale feedback or monitor signals. The notice is discarded when that turn ends.
+
 `github-feedback.json` records every immutable PR feedback key's first-seen
 assignment revision, then marks it acknowledged only after its student turn
 succeeds. This prevents pending or completed feedback from replaying or
 rebinding to a later assignment revision after a restart.
+Feedback first seen for an earlier revision that has no conversation in
+`student-conversations.json` is recorded as acknowledged (superseded): no
+conversation exists to receive it, and opening one would replay a stale
+revision before the current one could start.
 
 OpenHands stores base state and individual events beneath that UUID. A killed
 worker resumes from the last persisted event. An in-flight response or tool
@@ -327,7 +376,8 @@ The controller marks a conversation's initial controller context delivered only 
 Role state uses pod-local storage and survives controller or container restarts
 within the same pod. Replacing or rescheduling a pod starts fresh local state;
 the PR, branch, typed result, W&B runs, and Weave trace remain the durable
-handoff.
+handoff. A replaced student therefore starts the PR's current assignment
+revision directly and records earlier revisions' feedback as superseded.
 
 No default path may be relative to the current workspace. Senpai removes only
 its generated PR Markdown artifacts after 24 hours. It does not delete
@@ -439,6 +489,22 @@ Each native terminal session receives target settings after shell startup,
 including new and recovered tmux panes. Later commands can change that
 session's environment. This adapter uses the pinned SDK's environment-export
 callback and preserves native parallel terminal execution.
+
+`SENPAI_TARGET_BASE_PYTHON` marks a student image built on a target base image
+with `Dockerfile.student-on-base`. There the trusted runtime keeps its own
+interpreter, and bootstrap creates the target venv from the base image's
+interpreter instead. A `.pth` entry adds that interpreter's site directories,
+including those of a base that is itself a virtual environment, and runs their
+`.pth` files, so editable installs in the base resolve. Target code then sees
+the base image's packages, not the trusted environment's: runtime packages such
+as wandb and weave are not shared, and bootstrap writes no `senpai-runtime.pth`
+and no shared console scripts. pip comes from the base image, so
+`python -m pip` installs into the target venv and resolves packages on the base
+path, and bootstrap writes a `pip` launcher into the target venv that runs the
+target interpreter with `-m pip`, so a bare `pip` does the same. An existing
+`pip` there is kept. Bootstrap runs the base interpreter isolated (`-I`) so
+target files cannot load during startup, and it never runs Senpai's interpreter
+for target setup.
 Bootstrap also creates missing target launchers for the trusted environment's
 console scripts. Each launcher executes the original read-only script with
 target Python, so shared commands and their Python workers see target packages.
@@ -462,17 +528,18 @@ SDK upgrades must retain the executable plugin-isolation test.
 
 The SDK and tools use the same immutable revision of
 [`morganmcg1/software-agent-sdk`](https://github.com/morganmcg1/software-agent-sdk)
-and are based on OpenHands SDK 1.49.6. The dependency declarations, `uv.lock`,
+and are based on OpenHands SDK 1.73.1. The dependency declarations, `uv.lock`,
 and runtime CI pin that revision so tests and image builds use the same fork
 code.
 
-`prompt_cache_configuration()` sets:
+Senpai configures the prompt cache by provider.
 
-- Anthropic: `prompt_cache_ttl="1h"`;
-- GPT-5.6: one explicit cache breakpoint on the stable system block,
-  `prompt_cache_options.mode="explicit"`, and a 30-minute TTL;
-- older compatible OpenAI models: `prompt_cache_retention="24h"`; and
-- other providers: no provider-specific cache option.
+- Anthropic uses `prompt_cache_ttl="1h"`.
+- GPT-5.6, GPT-6 Astra and GPT-6.3 Astra use one explicit cache breakpoint
+  on the stable system block, `prompt_cache_options.mode="explicit"`, and
+  a 30-minute TTL.
+- Older compatible OpenAI models use `prompt_cache_retention="24h"`.
+- Other providers receive no provider-specific cache option.
 
 The fork emits an Anthropic cache-control `ttl` only when explicit Anthropic
 caching is active. Its tests prove the five-minute wire form remains unchanged,
@@ -487,21 +554,34 @@ every process restart, passed as `previous_response_id`, and paired only with
 inputs created after that response. System instructions and tools remain
 explicit on every request.
 
-Stored Responses and Anthropic compaction chains serialize incoming messages
-while an asynchronous model request runs. This keeps unsent messages after the
-persisted response boundary, so the next request includes them. Other modes
-retain upstream OpenHands' ability to receive messages during model requests.
+During a stored Responses or Anthropic compaction request, OpenHands queues
+incoming messages until it saves the response. This order ensures that the
+next request includes every queued message, even when a message arrives on
+the final iteration.
 
 Senpai sets `reasoning_context="all_turns"` and `reasoning_summary="auto"` so
 supported models can reuse server-side private reasoning and return the most
 detailed available summary. The standalone runner and launcher default to
-Claude Opus 5.5 at `xhigh` for advisors and `high` for students. Explicit
-GPT-5.6 profiles also accept `max`, which uses API `max` effort with Responses
-`reasoning.mode: pro`. Automatic OpenAI compaction starts at
-the `compaction_trigger_tokens` value from `senpai.yaml`, which defaults to
-200,000 rendered tokens. The OpenHands condenser is disabled for that provider
+Claude Opus 5.5 at `xhigh` for advisors and `high` for students. GPT-5.6 and
+GPT-6 Astra use `reasoning.mode: pro` at `max` effort. GPT-6.3 Astra sends
+`reasoning.effort: max` without a mode override. Both Astra profiles reject
+`none`.
+
+Senpai sets a 128,000-token output budget for both Astra models, GPT-5.6,
+GPT-5.6 Sol, Opus 4.8, Opus 5, Opus 5.5, Sonnet 5, Fable 5 and Fable 5.1.
+OpenHands otherwise caps the inferred budget at 16,384 tokens.
+
+OpenAI compacts at the conversation's token trigger, which defaults to
+600,000 rendered tokens. The OpenHands condenser is disabled for that provider
 chain, but its complete local event log remains durable and is used to recover
 the latest response ID after restart.
+
+Each OpenAI compaction item produces a `ResponsesCompactionEvent` with the
+provider item ID and response ID. The event carries no encrypted content
+and stays out of the model's input. The stored response chain carries the
+compacted context forward. The advisor can search its latest saved
+`$SENPAI_OPENHANDS_STATE_DIR/research-state.json` on demand. A compaction
+does not enqueue a message or reload this file for any provider.
 
 Claude Opus 5.5, Fable 5.1, Fable 5, Opus 5, and Sonnet 5 profiles pass `max`
 through as provider-native `output_config.effort: max` with adaptive thinking. Senpai
@@ -509,17 +589,39 @@ never adds the OpenAI-only `reasoning.mode: pro` request body to Anthropic
 calls.
 
 Direct Anthropic models use native server-side compaction with the same
-`compaction_trigger_tokens` input-token trigger. OpenHands persists the returned
+input-token trigger. OpenHands persists the returned
 typed compaction block in the normal event log and replays it first in each
 later request, including after a process restart. Anthropic performs the token
 count after provider rendering; Senpai does not load a local tokenizer. This
 trigger is not a context-size cap. LiteLLM's normalized `prompt_tokens` can
 exceed it because that field sums the compaction and post-compaction sampling
 iterations; diagnose compaction from the raw iteration usage and returned
-compaction block. Senpai leaves Anthropic's compaction instructions unset so
-the provider uses its model-specific native prompt. The local condenser is
+compaction block. Senpai supplies `COMPACTION_SUMMARY_PROMPT` to preserve identifiers,
+results, decisions, and pending work. The local condenser is
 disabled for these conversations.
-Other providers retain the high-quality OpenHands condenser.
+Other providers retain the high-quality OpenHands condenser. Senpai sizes it
+from the launch configuration: it compacts when the counted input exceeds
+`compaction_trigger_tokens` (capped at the model's input limit) or when the
+conversation view holds more than `compaction_trigger_events` events, 400 by
+default. The view holds only LLM-convertible events, so hook executions do not
+count. Each condensation keeps the first four events and the most recent
+events that fit in half of whichever limit fired, the event window or the
+token cap. The same settings apply to agents built from markdown definitions,
+replacing the SDK's 240-event default.
+
+Each conversation has one token trigger and one event trigger. The advisor's
+and each student's own conversation use `advisor_compaction_trigger_tokens`
+and `advisor_compaction_trigger_events`, or the `student_` equivalents, when
+set, and the shared `compaction_trigger_tokens` and `compaction_trigger_events`
+otherwise. The launcher writes the role's values to
+`SENPAI_COMPACTION_TRIGGER_TOKENS` and `SENPAI_COMPACTION_TRIGGER_EVENTS`, and
+the shared values to `SENPAI_CHILD_COMPACTION_TRIGGER_TOKENS` and
+`SENPAI_CHILD_COMPACTION_TRIGGER_EVENTS`. Conversations on the shared smart,
+fast, and frontier profiles use the child values: delegated children at every
+depth, the supervisor, and the merge code reviewer. Those profiles run the
+same models in every role, so a large trigger sized for the advisor's model
+never reaches a smaller helper model. A runner without the child variables
+gives its children its own trigger.
 
 The complete durable transcript remains available as plain event JSON under
 `$SENPAI_OPENHANDS_STATE_DIR/$SENPAI_CONVERSATION_ID/events/`. The harness
@@ -550,9 +652,12 @@ summarizing subagent.
 GitHub mutations are separate, operation-specific tools without a union wrapper.
 There is no operation discriminator or model-supplied repository. The runtime
 binds repository, role, credentials, workspace, and configured branches outside
-the model-facing schema. It also canonicalizes every Senpai-authored comment to
-an `ADVISOR:` prefix or `**STUDENT: <student_name>**` header plus a blank line.
-The runtime supplies role and identity; models supply plain comment text.
+the model-facing schema. It adds a `**Advisor**`, `**Student: <student_name>**`,
+or `**Supervisor**` header followed by a blank line, `---`, and another blank line
+to authored PR bodies, comments, and Issue messages. Hidden protocol markers stay
+on the first line. The runtime supplies identity and the separator; models supply
+the Markdown content below them. Messages omit attribution footers and
+automatic `Working PR` links.
 
 Operations on an existing assignment share these fields. The PR number identifies
 the experiment PR. The assignment ID and revision ID identify the advisor's
@@ -571,11 +676,13 @@ on GitHub, so the tool can reject a change made after the student read the PR:
 | Tool | Role | Input beyond the shared `assignment` object |
 |---|---|---|
 | `create_assignment` | advisor | `assignment_id`, `revision_id`, `student`, `expected_base_sha`, `head_branch`, `title`, `body`; the base is the configured advisor branch |
+| `sync_advisor_branch` | advisor | none; fetches the configured advisor branch into the checkout and returns its remote head SHA |
 | `publish_advisor_branch` | advisor | `remote_branch_sha_before_push`, `local_commit_sha` |
 | `repair_assignment_routing` | advisor | `working_state` (`wip` or `review`) and a `blockers` list containing only `blocked`, `hold`, or `needs-rebase` |
 | `send_assignment_feedback` | advisor | `feedback_id`, `comment` |
-| `push_experiment_commit` | student | `local_commit_sha`, which must identify the current local commit (HEAD), with no uncommitted changes |
+| `push_experiment_commit` | student | `local_commit_sha`, which must identify the current local commit (HEAD), with no uncommitted changes to tracked files |
 | `post_assignment_comment` | student | `comment_id`, `comment` |
+| `fetch_branch` | student, advisor | `branch`; fetches that branch of the target repository into `refs/remotes/origin/<branch>` of the checkout, read-only, and returns its head SHA |
 | `post_peer_comment` | student | `target_pr_number`, `comment_id`, `comment`; `assignment` identifies the sender's own current PR |
 | `broadcast_message` | student | `broadcast_id`, `message` (at most 1,500 characters); `assignment` identifies the sender's own current PR |
 | `request_assignment_revision` | advisor | `new_revision_id`, `required_base_sha`, `comment` |
@@ -610,9 +717,8 @@ outside the launch's student list. Record the source PR and commit; write only
 to the assigned branch within its file and scientific scope.
 
 `post_peer_comment` authenticates both assignments on the same advisor base,
-posts on the recipient's PR, and binds both revisions. Assignment and peer
-comments include the sender's `Working PR` link. Exact replay is a no-op;
-changed text requires a new ID.
+posts on the recipient's PR, and binds both revisions. The hidden peer marker
+records the sender's PR. Exact replay is a no-op; changed text requires a new ID.
 
 `broadcast_message` records `broadcast:<broadcast_id>` on the sender's open WIP
 or review PR, then links copies to that discussion on every other current open
@@ -630,6 +736,47 @@ derives the PR and proposed local head from the structured result, then validate
 repository, assignment, revision, student, and current remote head before it can
 push. Marker comments are trusted only when authored by the authenticated token
 actor.
+
+Before posting, `post_assignment_comment` and `submit_experiment_result` check
+the identifiers the student quotes. The nearest context word within a few
+words of a token, in the same clause or its table column header, gives it a
+class, and each class has its own source. A W&B run id (in a run page URL, a
+run column, or after `run`, `W&B` or `wandb`) must be in the student's
+training records or in the run's W&B project. A commit (after `commit`,
+`SHA`, `HEAD` or a similar word) must resolve in the assignment worktree or,
+when the worktree has not fetched it, in the repository on GitHub, so a
+peer's PR head counts. A file digest (after `SHA-256`, `sha256sum`, `digest`
+or `checksum`, or any 64-hex token) must have been printed by a tool
+in the conversation, exactly or as a prefix of a printed digest; the `SHA` of
+`SHA-256` is not a commit word. A git object id (after `blob`, `hash-object`
+or `ls-tree`) must be in that tool output or an object of the worktree. A
+training id (after `training`) must be a prefix of a run record's id; a
+prefix shared by several records passes, and `training run <run-shaped id>`
+is checked as a W&B run. A
+run-shaped token within reach of `job`, `check`, `official`, `scored`,
+`submission` or `judge` belongs to a judge or job system and is not looked
+up. A hexadecimal token of seven or more characters with no label must have
+been printed by a tool, start a run record or recorded run id, or resolve as
+a commit. The tool output of a conversation is every observation and every
+delivered message, minus the tokens of the action an observation answers, so
+an echoed command or edited file does not vouch for what the agent typed; a
+tool error quoting the agent's call does not count; a new conversation starts
+with an empty index; and the system prompt, including `program.md`, is not
+tool output. A state word in the same clause
+as a run id must match the run's state class (running, finished, or stopped);
+a counted outcome such as `0 failed` or `failed=0` is not a state. The record
+vouches for the state only of the last W&B run of a terminal process;
+otherwise W&B does. A run supervised in the student pod whose launch
+declared `expected_exit_codes` (which must include 0) is recorded as finished
+when it exits with one of them, keeping its error tail; the record then does
+not vouch for the W&B run's state, W&B does. A remote launch refuses the
+field. Bare numbers are never
+SHAs. Every refusal names the class of the identifier and how to fix it. A
+failed W&B or GitHub lookup refuses the call as unchecked, so nothing
+unverified is published.
+`push_experiment_commit` and `submit_experiment_result` resolve abbreviated
+SHAs to the full commit before their other checks, and push and report the
+full SHA. `post_peer_comment` and `broadcast_message` are not checked.
 
 Assignment creation checks the remote base SHA, creates an isolated empty
 assignment commit with `git commit-tree`, publishes with force-with-lease,
@@ -651,8 +798,8 @@ research-base SHA rather than leaving that base implicit.
 Student submission verifies the assignment branch and exact local result commit,
 publishes that commit with a remote-head lease, upserts the typed result, marks
 the PR ready, reconciles `status:review`, and verifies all postconditions.
-Uncommitted worktree changes are not published. Training separately requires a
-clean worktree. The label itself is the cross-node notification. A schema-valid result is immutable for its assignment
+Uncommitted worktree changes are not published. Training separately requires
+every tracked file to be committed. The label itself is the cross-node notification. A schema-valid result is immutable for its assignment
 revision and head: canonical-identical duplicates are one idempotent result,
 while different evidence must use a new commit or revision. Result records are
 append-only across revision/head identities, and gates select only the record
@@ -679,31 +826,58 @@ existing subagent dispatcher and immediately returns its delegated task state.
 The worker starts one fresh code review with the configured smart model and
 smart reasoning effort, using an isolated Git snapshot of the exact PR head
 and current research base. It receives no advisor conversation history or
-parent-history directory. Its prompt includes the full PR body, issue comments,
-submitted reviews, and inline review comments. Its system context includes the
-full target program as research-agent guidance, with a separate reviewer role.
-The review checks code quality, minimal scope, and unused code, configs, flags,
-or files left by unsuccessful experiments. Scientific validity and experiment
-selection remain the advisor's
-responsibility. Required docs, useful tests, reproducibility artifacts, and
-justified complexity remain valid exceptions.
+parent-history directory. Its prompt includes the PR diff, which starts with a
+summary of every changed file, and the PR body with its newest issue comments,
+submitted reviews, and inline review comments. The embedded context holds as
+many characters as the reviewer's child compaction trigger has tokens, about a
+third of the usable window. Discussion gets a quarter of it and the diff the rest; the body
+and each entry keep at most a quarter of the discussion share, older entries are
+omitted, and the reviewer inspects the rest of the snapshot with Git. Its system
+context includes the full target program as research-agent guidance, with a
+separate reviewer role.
+
+The review blocks only incorrect or unsafe code, violations of the target
+program's rules or file boundaries, generated artifacts or files unrelated to
+the task, and dead code, configs, or substantial unnecessary complexity left by
+the experiment. Documentation length or wording, naming, CLI flags, formatting,
+and minor simplifications are non-blocking notes on an approval. Scientific
+validity and experiment selection remain the advisor's responsibility.
+Required docs, useful tests, reproducibility artifacts, and justified
+complexity remain valid exceptions.
+
+The first review attempt has two thirds of the worker's review time. If it ends
+without a verdict, the worker starts one fresh retry with a quarter of the
+context and a note that the earlier attempt ran out of time, and gives it the
+remaining time. If the retry also ends without a verdict, the merge is blocked
+with the elapsed time in its reason.
 
 Only a valid Pydantic verdict submitted through the agent's structured `finish`
 tool can approve a merge. The worker checks the assignment, PR context, labels,
 mergeability, result evidence, and live base again after review. A rejection or
-incomplete review blocks merging. For a rejected verdict, the worker posts
-actionable PR feedback when the exact assignment and head still match, using a
-merge-review marker that does not wake the student. Infrastructure failures
-return only to the advisor through the delegated completion event. Comment
-failures are included in that outcome. The advisor can continue
+incomplete review blocks merging. For each completed review of a current, open
+PR, the worker posts a comment labeled "Senpai Supervisor — merge review", with
+the verdict, summary, reviewed head and base, blocking findings, and non-blocking
+notes. It posts only when
+the exact assignment and head still match, using a merge-review marker that
+does not wake the student. The worker publishes approval after the final checks
+and before merging. Publication must succeed. If the PR merged during review,
+the worker reports the completed merge without posting another comment.
+Review text that exceeds 60,000 characters is shortened with an explicit
+truncation notice. Infrastructure failures return only to the advisor through
+the delegated completion event. Comment failures are included in that outcome. The advisor can continue
 other work and use `agent_status` or `cancel_agents` with the returned task ID.
 
 `request_supervisor` binds a repair Issue to its repository, advisor branch,
-recipient and current student assignment. The target controller pauses turns
-and checkout reconciliation while one fresh `smart` child runs through the
-existing delegation registry. Active children or training, stale assignments
-and holds block repair. A verified Pydantic result resumes the original
-conversation once, after assignment and head checks; failure leaves quarantine
+recipient and current student assignment, including the exact PR head at
+request time. The target controller pauses turns and checkout reconciliation
+while one fresh `smart` child runs through the existing delegation registry.
+Active children or training, stale assignments and holds block repair. Before
+the repair and again before resuming, the PR head may only have moved forward:
+GitHub's compare API must show that it contains the requested head, because an
+advisor checkout may lack the student's commits. Routing, revision and status
+are checked at that live head, and a student checkout must contain the live
+head. Any other head change fails the repair. A verified Pydantic
+result resumes the original conversation once; failure leaves quarantine
 intact. Saved outcomes survive publication retries. Cross-pod result Issues
 close after the requester stores the reply locally; inbox processing and
 acknowledgement need no GitHub access. Polling covers pending work. Repairs add
@@ -788,7 +962,12 @@ waits for the requested number, and `change` returns when any selected task
 changes state or immediately when one has an uncollected terminal result. Its
 timeout is required and capped at 300 seconds; expiry returns
 `satisfied=false`, current records, elapsed time, and next-step guidance without
-cancelling unfinished work. Any terminal results included in that response are
+cancelling unfinished work. The guidance of a timed-out wait reports the
+wall-clock time, the wait's place in the run of consecutive timeouts on the
+same tasks, the total time waited, and each task's state, age, last record
+change and last log growth, so no two timeout observations are alike; the SDK
+reads a repeated identical action and observation as a stuck agent and ends
+the turn. Any terminal results included in that response are
 marked collected so a later event does not repeat them. `agent_status` is a
 non-blocking snapshot. With no
 task IDs, it returns up to eight direct tasks that are active or have an
@@ -834,8 +1013,8 @@ execution, and extraction. `model=smart` defaults to
 synthesis, and failure diagnosis. `model=frontier` defaults to
 `anthropic/claude-opus-5-5` at `max` for the hardest quality-first work. The
 provider prefix determines the required credential
-(`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`); model-facing calls never select
-credential names.
+(`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `WANDB_API_KEY`, or
+`CUSTOM_OPENAI_API_KEY`); model-facing calls never select credential names.
 
 Reasoning effort is validated against the selected model. Provider-specific
 request configuration maps GPT-5.6 `max` to Responses Pro mode; invalid
@@ -881,7 +1060,7 @@ Students receive:
 
 ```text
 run_training(spec: TrainingSpec) -> TrainingResult
-get_training_status(training_id: str) -> TrainingResult
+get_training_status(training_id: str, wait_seconds: int = 0) -> TrainingResult
 cancel_training(training_id: str) -> TrainingResult
 monitor_training(
   training_id,
@@ -948,8 +1127,14 @@ training. Explicit cancellation and
 timeout still delete the remote workload and persist a terminal result before
 releasing ownership.
 
-The student commits the exact implementation and cleans the worktree before an
-expensive launch. Before reserving resources or starting a process, `run_training`
+The student commits the exact implementation before an expensive launch;
+`run_training` refuses a modified tracked file by name, and records untracked,
+not ignored files in a snapshot commit beside `HEAD`
+(`refs/senpai/snapshots/<sha>`, up to 1 MiB per file, 2,000 files and 64 MiB
+per snapshot, the rest named only) and in the run record (the first twenty
+paths and the count), so lane output does not block a launch. The refs
+accumulate for the life of the checkout. A remote worker runs from `HEAD`
+without those files, and a remote launch whose `argv` names one is refused. Before reserving resources or starting a process, `run_training`
 reads the current open WIP assignment from GitHub and checks that its revision
 maps to this conversation in `student-conversations.json`. Missing, ambiguous,
 unreadable, or superseded assignments prevent a new launch. This admission check
@@ -960,8 +1145,9 @@ is an optional policy upgrade for useful metric gates or staleness detection;
 changing it creates a new durable policy revision. Repeating the same policy,
 or changing only its polling interval or staleness timeout, retains its revision
 and samples. A shorter polling interval advances the next scheduled poll. Changing
-A → B → A creates three distinct revisions. A run's conversation owner cannot
-change. Terminal monitors cannot be reactivated by registering another policy.
+A → B → A creates three distinct revisions. Only assignment handover can
+change a run's conversation owner. Re-registering a policy cannot change the
+owner or reactivate a terminal monitor.
 
 Each local run's requested timeout is a total wall-clock ceiling, not merely the
 point at which shutdown begins. TERM is sent early enough that the configured
@@ -974,10 +1160,20 @@ cancellations still emit a terminal notification. Target
 training code remains responsible for handling SIGTERM and flushing external
 services such as W&B before the grace period expires.
 
-The controller polls only monitors that are due. It fetches one latest selected
-metric value from W&B, evaluates deterministic threshold/change/staleness and
-terminal-state rules, and persists deduplicated compact signals. Ordinary
-polls use no LLM tokens.
+The controller samples metrics only for monitors that are due, but evaluates
+a run's terminal record as soon as it polls. The training supervisor wakes
+the controller from its idle sleep when a run ends, so the student resumes
+within seconds of the terminal state instead of at the next poll tick. A
+local run whose log stops growing for the supervisor's stall interval
+(`SENPAI_TRAINING_LOG_STALL_SECONDS`, 1800 s by default, set per launch with
+`--training_log_stall_seconds`) is flagged in its record with its last log
+line, wakes the controller the same way, and raises one informational
+`log_stalled` signal per stall, which says that a quiet measurement session is
+normal and asks the student to check GPU utilisation and the run's expected
+duration before cancelling. The
+controller fetches one latest selected metric value from W&B, evaluates
+deterministic threshold/change/staleness and terminal-state rules, and
+persists deduplicated compact signals. Ordinary polls use no LLM tokens.
 
 Metric samples reject NaN and infinities. A failure in one monitor's training
 status or W&B lookup advances that monitor's schedule and emits one
@@ -987,17 +1183,17 @@ monitor policy resets its derived samples but retains earlier signals. Metric,
 staleness, and monitor-error keys include the policy revision; terminal status
 keys identify the run and terminal state independently of policy. Poll results
 from an obsolete revision cannot update the current policy's samples or signals.
+Changing cadence invalidates pending age calculations and preserves hard errors.
 Terminal status capture and monitor retirement share one transaction, so a
 concurrent policy change cannot lose completion.
 
 Every persisted actionable signal directly creates a compact
-`training_monitor` wake for the signal's original student conversation UUID.
-No intermediate LLM call gates these events: registering the monitor policy is
-the student's request to resume when one of its conditions emits a signal. The
-signal's routing and payload are frozen on first capture. It remains pending
-until that exact conversation successfully handles it, except that authoritative
-terminal status supersedes outstanding metric-staleness warnings. Superseded
-warnings retain their contents and a reason; they are not marked handled.
+`training_monitor` wake for the run's owner. The controller stores the original
+payload when it captures the signal. Replaying an alert never recalculates its age.
+If an assignment changes, the student selector routes outstanding signals to the
+new owner. The signal remains pending until its owner handles it. Terminal status
+supersedes outstanding metric-staleness and log-stall warnings. Superseded
+warnings retain their content and reason without a delivery receipt.
 Supersession applies to the monitor outbox; messages already transferred to the
 inbox or conversation history remain unchanged. Unacknowledged metric gates, monitoring errors, and terminal facts remain due.
 
@@ -1007,8 +1203,9 @@ child result for one assignment cannot consume or permanently block a training
 event for another.
 
 The Stop hook always verifies the automatic monitor marker and normally
-requires a clean worktree. While queued PR feedback waits for a safe boundary,
-a role-local marker waives only the clean-worktree check; the pump clears it
+requires every tracked file to be committed, naming the ones that are not;
+untracked files may stay. While queued PR feedback waits for a safe boundary,
+a role-local marker waives only that check; the pump clears it
 before delivery and on entry and exit.
 The advisor and advisor children never receive training tools.
 
@@ -1083,7 +1280,8 @@ The controller supplies the GitHub URL from its configured repository, disables
 hooks and credential helpers, ignores global and system Git configuration, and
 clears inherited Git and proxy settings. The network process never reads the
 checkout's Git configuration. Push staging shares only the checkout's object
-directory and shallow boundaries, then verifies the staged commit SHA.
+directory and shallow boundaries, disables the alternate-refs command so no Git
+process starts inside the checkout, then verifies the staged commit SHA.
 Assignment creation fetches the base at depth one; idempotent replay fetches the
 assignment at depth two to verify its parent, tree, and message. These fetches do
 not change the advisor checkout. Pushes retain expected-SHA checks, ancestry
@@ -1093,7 +1291,26 @@ including an idempotent retry, a credential-free local Git command updates
 its value before network work and preserves concurrent changes. It does not
 follow symbolic refs, run hooks, or move the working branch, HEAD, index, or files.
 Other local update failures report that publication succeeded so a retry can
-repair the tracking ref. The bootstrap runner and
+repair the tracking ref.
+
+That post-push update covers only commits the checkout pushed itself. Merges
+land through the GitHub API, so a long-lived checkout otherwise never observes
+them, and every later lease-checked publication from it fails because its local
+history does not descend from the live branch. `sync_advisor_branch` closes
+that gap; the advisor runs it, then rebases, before publishing. Publication does
+not refresh on its own, because its lease is the remote SHA the advisor read.
+The refresh copies refs in two hops: an https-only fetch into a disposable bare
+repository that holds the Authorization header, then a file-only fetch from that
+repository into the checkout. The checkout's Git receives no credential and
+cannot reach the network, so it never becomes a token oracle. The disposable
+repository borrows the checkout's objects and shallow boundaries and negotiates
+from the current tracking SHA, so only missing history crosses the network; it
+does not run Git inside the checkout to list alternate refs. The same two-hop
+path hydrates student assignments. The checkout receives the remote head under a
+private ref, and a credential-free compare-and-swap then moves
+`refs/remotes/<remote>/<branch>`. Like the post-push update, it preserves a
+concurrent newer value, does not follow symbolic refs, and does not move the
+working branch, HEAD, the index, or files. The bootstrap runner and
 target pre-push hooks remain behavioral guards; typed publication bypasses them
 and applies its own branch and lease checks. Before creating a remote branch,
 the typed assignment tool requires a configured student and a `<student>/`

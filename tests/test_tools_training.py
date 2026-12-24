@@ -1,6 +1,7 @@
 import json
 import subprocess
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -42,12 +43,14 @@ class StubTraining:
         self.workspace = workspace
         self.result = result
         self.launched: list[TrainingSpec] = []
+        self.worktrees: list[object] = []
         self.status_checks: list[str] = []
         self.cancelled: list[str] = []
         self.closed = False
 
-    def run_training(self, spec: TrainingSpec) -> TrainingResult:
+    def run_training(self, spec: TrainingSpec, *, worktree=None) -> TrainingResult:
         self.launched.append(spec)
+        self.worktrees.append(worktree)
         return self.result
 
     def get_training_status(self, training_id: str) -> TrainingResult:
@@ -62,10 +65,31 @@ class StubTraining:
         self.closed = True
 
 
+class SequencedTraining(StubTraining):
+    """Return each queued record once, then the last one for every later check."""
+
+    def __init__(self, workspace: Path, results: list[TrainingResult]):
+        super().__init__(workspace, results[-1])
+        self.results = list(results)
+
+    def get_training_status(self, training_id: str) -> TrainingResult:
+        self.status_checks.append(training_id)
+        if len(self.results) > 1:
+            return self.results.pop(0)
+        return self.results[0]
+
+
 def init_workspace(tmp_path: Path) -> Path:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     subprocess.run(["git", "init", "--quiet"], cwd=workspace, check=True)
+    subprocess.run(["git", "config", "user.name", "Student"], cwd=workspace, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "student@example.com"], cwd=workspace, check=True
+    )
+    subprocess.run(
+        ["git", "commit", "-q", "--allow-empty", "-m", "baseline"], cwd=workspace, check=True
+    )
     return workspace
 
 
@@ -139,8 +163,9 @@ def test_training_rechecks_live_revision_before_each_launch(
         assignment_runtime.github.pr["body"] = render_assignment_marker(
             assignment_record(revision_id="revision-2")
         )
-        with pytest.raises(PermissionError, match="revision-1.*revision-2"):
+        with pytest.raises(PermissionError, match="revision-1.*revision-2") as refused:
             launch(action, old_conversation)
+        assert "finish this turn" in str(refused.value)
         assert training.launched == [action.spec]
         assert monitors.spec("training-17").conversation_id == old_conversation.id
         assert len(monitors.active()) == 1
@@ -313,17 +338,26 @@ def test_training_error_tail_requires_the_conversation_secret_registry(
         TrainingResultObservation.from_result(result, conversation)
 
 
-def test_run_training_requires_a_clean_worktree_before_starting(
+def committed_workspace(tmp_path: Path) -> Path:
+    workspace = init_workspace(tmp_path)
+    (workspace / "candidate.py").write_text("print('committed')\n")
+    subprocess.run(["git", "add", "candidate.py"], cwd=workspace, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "candidate"], cwd=workspace, check=True)
+    return workspace
+
+
+def test_run_training_refuses_a_modified_tracked_file_and_names_it(
     tmp_path: Path, assignment_runtime
 ):
-    workspace = init_workspace(tmp_path)
+    workspace = committed_workspace(tmp_path)
     (workspace / "candidate.py").write_text("print('uncommitted')\n")
+    (workspace / "results.json").write_text("{}\n")
     training = StubTraining(workspace, finished_result(tmp_path))
     monitors = MonitorStore(tmp_path / "monitors.sqlite3")
     tool = RunTrainingTool.create(training, monitors, assignment_runtime.guard)[0]
 
     try:
-        with pytest.raises(RuntimeError, match="clean before training"):
+        with pytest.raises(RuntimeError) as error:
             tool.executor(
                 RunTrainingAction(
                     spec=TrainingSpec(
@@ -335,10 +369,107 @@ def test_run_training_requires_a_clean_worktree_before_starting(
                 SimpleNamespace(id=uuid.uuid4()),
             )
 
+        assert "uncommitted changes to tracked files: candidate.py" in str(error.value)
+        assert "results.json" not in str(error.value)
         assert training.launched == []
         assert monitors.active() == []
     finally:
         monitors.close()
+
+
+def test_run_training_starts_with_untracked_lane_output_and_records_it(
+    tmp_path: Path, assignment_runtime
+):
+    workspace = committed_workspace(tmp_path)
+    (workspace / "lane").mkdir()
+    (workspace / "lane" / "results.json").write_text("{}\n")
+    (workspace / "lane" / "scratch.py").write_text("pass\n")
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=workspace, text=True
+    ).strip()
+    training = StubTraining(workspace, finished_result(tmp_path))
+    monitors = MonitorStore(tmp_path / "monitors.sqlite3")
+    tool = RunTrainingTool.create(training, monitors, assignment_runtime.guard)[0]
+
+    try:
+        tool.executor(
+            RunTrainingAction(
+                spec=TrainingSpec(
+                    argv=("python", "candidate.py"),
+                    cwd=workspace,
+                    timeout_seconds=20,
+                )
+            ),
+            SimpleNamespace(id=assignment_runtime.conversation_id),
+        )
+    finally:
+        monitors.close()
+
+    assert len(training.launched) == 1
+    [worktree] = training.worktrees
+    assert worktree.head_sha == head
+    assert worktree.untracked_paths == ("lane/results.json", "lane/scratch.py")
+    assert worktree.snapshot_sha is not None
+    stored = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", worktree.snapshot_sha],
+        cwd=workspace,
+        text=True,
+    ).split()
+    assert stored == ["candidate.py", "lane/results.json", "lane/scratch.py"]
+
+
+def test_training_observation_names_untracked_files_and_the_snapshot(tmp_path: Path):
+    from senpai_agent.training import worktree_record_fields
+    from senpai_agent.worktree_snapshot import WorktreeSnapshot
+
+    paths = tuple(f"lane/out-{index:02d}.json" for index in range(25))
+    fields = worktree_record_fields(WorktreeSnapshot("a" * 40, paths, "b" * 40))
+    result = finished_result(tmp_path).model_copy(update=fields)
+
+    delivered = json.loads(
+        TrainingResultObservation.from_result(result, None).to_llm_content[0].text
+    )
+
+    assert delivered["source_commit"] == "a" * 40
+    assert delivered["worktree_snapshot"] == "b" * 40
+    # The record keeps the first twenty paths and the count; the snapshot
+    # commit message names them all.
+    assert result.untracked_paths == paths[:20]
+    assert delivered["untracked_paths"] == list(paths[:20])
+    assert delivered["untracked_count"] == 25
+    assert "git show --stat " + "b" * 40 in delivered["worktree_note"]
+    assert "commit any file the result depends on before submitting" in delivered["worktree_note"]
+
+    clean = json.loads(
+        TrainingResultObservation.from_result(
+            finished_result(tmp_path), None
+        ).to_llm_content[0].text
+    )
+    assert "untracked_paths" not in clean
+    assert "worktree_note" not in clean
+
+
+def test_a_remote_runs_note_says_the_worker_ran_without_the_untracked_files(tmp_path: Path):
+    from senpai_agent.training import KubernetesTrainingSpec
+
+    result = finished_result(tmp_path).model_copy(
+        update={
+            "source_commit": "a" * 40,
+            "worktree_snapshot": "b" * 40,
+            "untracked_paths": ("configs/sweep.yaml",),
+            "untracked_count": 1,
+            "kubernetes_spec": KubernetesTrainingSpec(
+                kind="Job", name="senpai-fred-fern-1", namespace="research", wandb_run_id="r1"
+            ),
+        }
+    )
+
+    delivered = json.loads(
+        TrainingResultObservation.from_result(result, None).to_llm_content[0].text
+    )
+
+    assert "The worker ran from source_commit without them" in delivered["worktree_note"]
+    assert "commit it and launch again" in delivered["worktree_note"]
 
 
 def test_run_training_requires_a_conversation_before_starting(
@@ -443,6 +574,45 @@ def test_monitor_training_replaces_only_a_running_policy(
             "the controller will resume this same conversation "
             f"({conversation_id}) when action is needed."
         )
+    finally:
+        monitors.close()
+
+
+def test_handed_over_training_is_cancelled_by_the_current_revision(
+    tmp_path: Path, assignment_runtime
+):
+    workspace = init_workspace(tmp_path)
+    training = StubTraining(workspace, finished_result(tmp_path))
+    monitors = MonitorStore(tmp_path / "monitors.sqlite3")
+    previous = assignment_runtime.conversation_id
+    current = assignment_runtime.registry.for_assignment("assignment-7", "revision-2")
+    RunTrainingTool.create(training, monitors, assignment_runtime.guard)[0].executor(
+        RunTrainingAction(
+            spec=TrainingSpec(
+                argv=("python", "train.py"),
+                cwd=workspace,
+                timeout_seconds=20,
+            )
+        ),
+        SimpleNamespace(id=previous),
+    )
+
+    try:
+        monitors.reassign("training-17", current)
+        cancel = CancelTrainingTool.create(training, monitors)[0].executor
+        with pytest.raises(PermissionError, match="different student conversation"):
+            cancel(
+                CancelTrainingAction(training_id="training-17"),
+                SimpleNamespace(id=previous),
+            )
+
+        cancel(
+            CancelTrainingAction(training_id="training-17"),
+            SimpleNamespace(id=current),
+        )
+
+        assert training.cancelled == ["training-17"]
+        assert monitors.active() == []
     finally:
         monitors.close()
 
@@ -656,3 +826,261 @@ def test_get_training_status_delivers_complete_structured_pod_evidence(tmp_path,
     delivered = json.loads(observed.to_llm_content[0].text)
     assert delivered[field] == receipt
     assert training.status_checks == ['training-17']
+
+
+def running_result(tmp_path: Path) -> TrainingResult:
+    return finished_result(tmp_path).model_copy(
+        update={"state": TrainingState.RUNNING, "exit_code": None}
+    )
+
+
+def status_tool(training, monkeypatch: pytest.MonkeyPatch):
+    from senpai_agent.tools import GetTrainingStatusTool
+
+    monkeypatch.setattr(training_tools, "_STATUS_POLL_SECONDS", 0.02)
+    return GetTrainingStatusTool.create(training)[0]
+
+
+def test_get_training_status_waits_for_a_terminal_state(tmp_path: Path, monkeypatch):
+    from senpai_agent.tools import GetTrainingStatusAction
+
+    running = running_result(tmp_path)
+    training = SequencedTraining(tmp_path, [running, running, finished_result(tmp_path)])
+    tool = status_tool(training, monkeypatch)
+
+    started = time.monotonic()
+    observed = tool.executor(
+        GetTrainingStatusAction(training_id="training-17", wait_seconds=30)
+    )
+
+    assert observed.state is TrainingState.FINISHED
+    assert observed.status_note == ""
+    assert training.status_checks == ["training-17"] * 3
+    assert time.monotonic() - started < 5
+
+
+def test_get_training_status_wait_is_bounded_and_says_to_finish_the_turn(
+    tmp_path: Path, monkeypatch
+):
+    from senpai_agent.tools import GetTrainingStatusAction
+
+    training = StubTraining(tmp_path, running_result(tmp_path))
+    tool = status_tool(training, monkeypatch)
+
+    started = time.monotonic()
+    observed = tool.executor(
+        GetTrainingStatusAction(training_id="training-17", wait_seconds=1)
+    )
+    waited = time.monotonic() - started
+
+    assert observed.state is TrainingState.RUNNING
+    assert 1 <= waited < 5
+    delivered = json.loads(observed.to_llm_content[0].text)
+    assert delivered["status_note"].startswith("Still running after 1 s.")
+    assert "finish the turn" in delivered["status_note"]
+    assert "wait_seconds (up to 600)" in delivered["status_note"]
+    assert len(training.status_checks) > 10
+
+
+def test_repeated_status_checks_on_a_running_run_are_paced(tmp_path: Path, monkeypatch):
+    from senpai_agent.tools import GetTrainingStatusAction
+
+    monkeypatch.setattr(training_tools, "STATUS_REPEAT_SECONDS", 1.5)
+    running = running_result(tmp_path)
+    training = SequencedTraining(
+        tmp_path, [running] * 400 + [finished_result(tmp_path)]
+    )
+    tool = status_tool(training, monkeypatch)
+    action = GetTrainingStatusAction(training_id="training-17")
+
+    started = time.monotonic()
+    first = tool.executor(action)
+    first_took = time.monotonic() - started
+    # A short wait on a repeat is paced too: the floor is the repeat interval.
+    second = tool.executor(GetTrainingStatusAction(training_id="training-17", wait_seconds=1))
+    second_took = time.monotonic() - started - first_took
+
+    assert first.state is TrainingState.RUNNING
+    assert first_took < 0.3
+    assert first.status_note.startswith("Still running. ")
+    assert "repeat call" not in first.status_note
+    assert second.state is TrainingState.RUNNING
+    assert 1.3 <= second_took < 4
+    assert second.status_note.startswith("This repeat call waited")
+    assert "returns the latest record" in second.status_note
+
+    training.results = [finished_result(tmp_path)]
+    started = time.monotonic()
+    third = tool.executor(action)
+    assert third.state is TrainingState.FINISHED
+    assert time.monotonic() - started < 0.3
+    # A run that ended is forgotten; a check of another run is never paced.
+    assert tool.executor(GetTrainingStatusAction(training_id="training-18")).state is (
+        TrainingState.FINISHED
+    )
+
+
+def test_a_log_stall_during_the_wait_ends_it(tmp_path: Path, monkeypatch):
+    from senpai_agent.tools import GetTrainingStatusAction
+
+    running = running_result(tmp_path)
+    stalled = running.model_copy(update={"log_stalled_since": 1_700_000_000.0})
+    training = SequencedTraining(tmp_path, [running, running, stalled])
+    tool = status_tool(training, monkeypatch)
+
+    started = time.monotonic()
+    observed = tool.executor(
+        GetTrainingStatusAction(training_id="training-17", wait_seconds=30)
+    )
+
+    assert observed.state is TrainingState.RUNNING
+    assert time.monotonic() - started < 5
+    assert training.status_checks == ["training-17"] * 3
+    assert "Its log stopped growing during the wait" in observed.status_note
+
+
+def test_a_terminal_record_read_by_its_own_conversation_retires_the_monitor(
+    tmp_path: Path, monkeypatch
+):
+    from senpai_agent.monitor import TrainingMonitorSpec
+    from senpai_agent.tools import GetTrainingStatusAction, GetTrainingStatusTool
+
+    monitors = MonitorStore(tmp_path / "monitors.sqlite3")
+    owner = uuid.uuid4()
+    monitors.register(TrainingMonitorSpec(training_id="training-17", conversation_id=owner))
+    training = SequencedTraining(
+        tmp_path, [running_result(tmp_path), finished_result(tmp_path)]
+    )
+    monkeypatch.setattr(training_tools, "_STATUS_POLL_SECONDS", 0.02)
+    status = GetTrainingStatusTool.create(training, monitor_store=monitors)[0].executor
+    action = GetTrainingStatusAction(training_id="training-17")
+
+    try:
+        assert status(action, SimpleNamespace(id=owner)).state is TrainingState.RUNNING
+        assert len(monitors.active()) == 1
+        # Another conversation reading the terminal record leaves the wake alone.
+        assert status(action, SimpleNamespace(id=uuid.uuid4())).state is TrainingState.FINISHED
+        assert len(monitors.active()) == 1
+
+        assert status(action, SimpleNamespace(id=owner)).state is TrainingState.FINISHED
+        assert monitors.pending_signals() == []
+
+        assert monitors.active() == []
+    finally:
+        monitors.close()
+
+
+def test_interrupting_a_status_wait_returns_the_running_record(
+    tmp_path: Path, monkeypatch
+):
+    from senpai_agent.tools import GetTrainingStatusAction
+
+    training = StubTraining(tmp_path, running_result(tmp_path))
+    tool = status_tool(training, monkeypatch)
+    observed: list[TrainingResultObservation] = []
+    thread = threading.Thread(
+        target=lambda: observed.append(
+            tool.executor(
+                GetTrainingStatusAction(training_id="training-17", wait_seconds=60)
+            )
+        )
+    )
+
+    started = time.monotonic()
+    thread.start()
+    time.sleep(0.2)
+    tool.executor.interrupt()
+    thread.join(5)
+
+    assert not thread.is_alive()
+    assert time.monotonic() - started < 3
+    assert observed[0].state is TrainingState.RUNNING
+
+
+def test_status_wait_is_bounded_by_the_schema():
+    from pydantic import ValidationError
+
+    from senpai_agent.tools import GetTrainingStatusAction
+
+    assert GetTrainingStatusAction(training_id="t", wait_seconds=600).wait_seconds == 600
+    for value in (601, -1):
+        with pytest.raises(ValidationError):
+            GetTrainingStatusAction(training_id="t", wait_seconds=value)
+
+
+def test_training_observation_shows_declared_exit_codes_only_when_set(tmp_path: Path):
+    declared = finished_result(tmp_path).model_copy(
+        update={"exit_code": 3, "expected_exit_codes": (0, 3)}
+    )
+
+    shown = json.loads(
+        TrainingResultObservation.from_result(declared, None).to_llm_content[0].text
+    )
+    plain = json.loads(
+        TrainingResultObservation.from_result(finished_result(tmp_path), None)
+        .to_llm_content[0].text
+    )
+
+    assert (shown["exit_code"], shown["expected_exit_codes"]) == (3, [0, 3])
+    assert "expected_exit_codes" not in plain
+    assert RunTrainingAction(
+        spec=TrainingSpec(
+            argv=("python", "gate.py"), cwd=tmp_path, timeout_seconds=5,
+            expected_exit_codes=(0, 3),
+        )
+    ).spec.expected_exit_codes == (0, 3)
+
+
+def test_log_stall_interval_defaults_to_half_an_hour():
+    from senpai_agent.training import DEFAULT_LOG_STALL_SECONDS, log_stall_seconds
+
+    assert DEFAULT_LOG_STALL_SECONDS == 1800
+    assert log_stall_seconds({}) == 1800
+    assert log_stall_seconds({"SENPAI_TRAINING_LOG_STALL_SECONDS": " "}) == 1800
+    assert log_stall_seconds({"SENPAI_TRAINING_LOG_STALL_SECONDS": "2400"}) == 2400
+
+
+def test_training_runtime_reads_the_log_stall_interval_from_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("NODES_PER_STUDENT", raising=False)
+    monkeypatch.delenv("SENPAI_TRAINING_IMAGE", raising=False)
+    monkeypatch.setenv("SENPAI_TRAINING_LOG_STALL_SECONDS", "90")
+    workspace = init_workspace(tmp_path)
+
+    try:
+        supervisor, _ = training_tools.training_runtime(workspace, tmp_path / "state")
+        assert supervisor.log_stall_seconds == 90
+    finally:
+        close_training_runtimes()
+
+    monkeypatch.setenv("SENPAI_TRAINING_LOG_STALL_SECONDS", "0")
+    with pytest.raises(RuntimeError, match="positive"):
+        training_tools.training_runtime(workspace, tmp_path / "other-state")
+
+
+def test_training_observation_reports_a_stalled_log(tmp_path: Path):
+    result = finished_result(tmp_path).model_copy(
+        update={
+            "state": TrainingState.RUNNING,
+            "exit_code": None,
+            "log_stalled_since": 1_700_000_000.0,
+            "last_log_line": "step 3 of 100",
+        }
+    )
+    conversation = SimpleNamespace(
+        state=SimpleNamespace(
+            secret_registry=SimpleNamespace(
+                mask_secrets_in_output=lambda text: text.replace("100", "<n>")
+            )
+        )
+    )
+
+    observed = TrainingResultObservation.from_result(result, conversation)
+    delivered = json.loads(observed.to_llm_content[0].text)
+
+    assert delivered["log_stalled_since"] == 1_700_000_000.0
+    assert delivered["last_log_line"] == "step 3 of <n>"
+
+    with pytest.raises(RuntimeError, match="secret registry"):
+        TrainingResultObservation.from_result(result, None)

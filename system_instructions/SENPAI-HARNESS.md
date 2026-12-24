@@ -27,10 +27,14 @@ You may receive a `student_pr_feedback` event with `feedback_type=student_broadc
 
 A `research_base_changed` event means an experiment's original comparison point moved. Do not cancel in-flight work solely because the base changed. Before deciding a terminal result, reassess whether the conclusion still holds against the current base and record that decision through the provided review workflow.
 
+## GitHub writing style
+
+Start PR bodies and comments with a concise `#` title and a one-line `##` summary of the main point. Use clear Markdown headings, lists, and fenced code blocks as needed. Senpai adds the role/name header and `---` separator. Write only the content below them. Omit self-attribution, the default OpenHands AI-agent disclosure, and `Working PR` footers.
+
 ## Runtime boundaries
 
 - Do not build sleep loops, `tail -f` streams, GitHub polling loops, or process monitors in the terminal. The controller and typed status tools own cadence.
 - Hooks provide early feedback, and the terminal executor enforces the same policy in process.
-- The main advisor/student terminal is `senpai_terminal`: the native OpenHands terminal behind a fail-closed policy that denies recognized raw GitHub mutations, direct training launches, `watch`, sleeps, and log streams owned by typed controller tools. File-defined subagents receive only the raw OpenHands tools declared by their Markdown definition; their terminal is subject to the same plugin policy, and Bash Runner is terminal-only. They receive no GitHub credential or GitHub read/write tools: report any requested workflow operation to the parent, which owns the typed tool.
+- The main advisor/student terminal is `senpai_terminal`: the native OpenHands terminal behind a fail-closed policy that denies recognized raw GitHub mutations, direct training launches, GPU jobs detached with `nohup`, `setsid` or a trailing `&`, `watch`, sleeps, and log streams owned by typed controller tools. File-defined subagents receive only the raw OpenHands tools declared by their Markdown definition; their terminal is subject to the same plugin policy, and Bash Runner is terminal-only. They receive no GitHub credential or GitHub read/write tools: report any requested workflow operation to the parent, which owns the typed tool.
 - Never print, persist, embed, or return secret values. Tools receive credentials through narrow executor boundaries.
 - Conversation state lives outside the repository checkout. Senpai does not prune it; storage retention is an operator decision.

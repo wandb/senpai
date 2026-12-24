@@ -33,6 +33,7 @@ import senpai_agent.github.merge_worker as merge_worker
 import senpai_agent.openhands_runner as runner
 from senpai_agent.github import http as github_http
 from senpai_agent.github.mailbox import GitHubMailbox
+from senpai_agent.github.pull_requests import PullRequest
 from senpai_agent.github.tools import GitHubWorkflowToolSet
 from senpai_agent.github.tools.contracts import AssignmentVersion, MergeExperimentAction
 from senpai_agent.github.tools.runtime import (
@@ -40,15 +41,20 @@ from senpai_agent.github.tools.runtime import (
     configure_github_credentials,
 )
 from senpai_agent.github.workflow import HttpResponse
+from senpai_agent.github.workflow.responses import PullRequestSnapshot
 from senpai_agent.models import render_assignment_marker, render_result_comment
+from senpai_agent.PROMPTS import CODE_QUALITY_REVIEW_PROMPT
 
 APPROVED = code_review.CodeQualityVerdict(
-    approved=True, review_summary="Focused change.", findings=[],
+    approved=True, review_summary="Focused change.", findings=[], notes=[],
 )
-FINDING = "model.py:1: Remove the unused fallback; callers already require a value."
+FINDING_TEXT = "Line 1: remove the unused fallback; callers already require a value."
+FINDING = code_review.ReviewFinding(path="model.py", finding=FINDING_TEXT)
 REJECTED = code_review.CodeQualityVerdict(
     approved=False, review_summary="Unnecessary complexity.", findings=[FINDING],
+    notes=[],
 )
+NOTE = "README.md: The experiment notes could be shorter."
 ADVISOR_HISTORY_SENTINEL = "Advisor-only history: the experiment improved the held-out metric."
 
 
@@ -221,6 +227,8 @@ def test_approval_reviews_pinned_source_with_smart_profile_before_merging(
         for entry in (*case.fake.comments, *case.reviews, *case.inline_comments):
             assert entry["body"] in prompt
         assert "model.py:1" in prompt and "model.py:2" in prompt
+        assert "model.py | 2" in prompt and "+baseline = 2" in prompt
+        assert "Report everything else as non-blocking notes and approve" in prompt
         reviewed_workspaces.append(config.workspace)
         on_structured_result(APPROVED)
         return 0
@@ -231,7 +239,14 @@ def test_approval_reviews_pinned_source_with_smart_profile_before_merging(
 
     assert result["state"] == "experiment_merged"
     assert case.fake.pr["merged"] is True
+    posted = case.fake.comments[-1]["body"]
+    assert "Senpai Supervisor — merge review" in posted
+    assert "**Verdict: Approved**" in posted
+    assert APPROVED.review_summary in posted
+    assert case.head_sha in posted and case.base_sha in posted
     assert case.fake.mutations == [(
+        "POST", f"/repos/{REPO}/issues/7/comments", {"body": posted},
+    ), (
         "PUT", f"/repos/{REPO}/pulls/7/merge",
         {"sha": case.head_sha, "merge_method": "squash"},
     )]
@@ -272,10 +287,188 @@ def test_missing_or_stale_pr_discussion_blocks_review_and_merge(
     assert "feedback_url" not in result
 
 
+def test_large_pr_review_prompt_stays_within_its_context_budget():
+    head_sha = "b" * 40
+    pull = PullRequestSnapshot(
+        number=7, node_id="PR_7", url=f"https://github.com/{REPO}/pull/7",
+        title="Large experiment", body="", base_ref="schmidhuber",
+        head_ref="experiment-7", head_sha=head_sha, labels=(), draft=False,
+        state="open", merged=False, mergeable=True, merge_commit_sha=None,
+    )
+    discussion = tuple(
+        {**comment(index, f"Discussion entry {index}. " + "x" * 5_000),
+         "created_at": f"2026-10-29T{index // 60:02d}:{index % 60:02d}:00Z"}
+        for index in range(1, 63)
+    )
+    record = PullRequest(
+        details={
+            "number": 7, "title": "Large experiment",
+            "html_url": f"https://github.com/{REPO}/pull/7",
+            "body": "Assignment details. " * 20_000,
+        },
+        issue_comments=discussion, reviews=(), inline_comments=(),
+    )
+    diff = (
+        " kernel.py | 2886 ++++++++++\n 1 file changed, 2886 insertions(+)\n\n"
+        + "".join(f"+line {index} of the kernel\n" for index in range(2886 * 3))
+    )
+    context_chars = 160_000
+
+    prompt = code_review.review_prompt(
+        pull, base_sha="a" * 40, merge_base="a" * 40, record=record, diff=diff,
+        context_chars=context_chars, minutes=39, retry=False,
+    )
+
+    # The template, its three commit SHAs, and the context budget.
+    assert len(prompt) <= len(CODE_QUALITY_REVIEW_PROMPT) + 3 * 40 + context_chars
+    assert len(diff) + len(record.details["body"]) > 2 * context_chars
+    assert " kernel.py | 2886" in prompt
+    assert "Diff truncated to fit the review budget" in prompt
+    assert "Truncated to fit the review budget" in prompt
+    assert "Discussion entry 62." in prompt
+    assert "Discussion entry 1." not in prompt
+    assert "### Recent discussion (5 of 62 entries; 57 older omitted)" in prompt
+    assert "within about 39 minutes" in prompt
+    assert "ran out of time" not in prompt
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False], ids=["verdict", "no-verdict"])
+def test_unfinished_review_retries_once_with_a_compact_prompt(
+    merge_case, monkeypatch, capsys, retry_succeeds,
+):
+    large_comment = "Earlier benchmark log. " + "y" * 8_000
+    merge_case.fake.comments.append(comment(2, large_comment))
+    attempts = []
+
+    def review(prompt, config, *, response_schema, on_structured_result):
+        attempts.append((prompt, config.delegation_deadline_epoch, config.conversation_id))
+        if len(attempts) == 2 and retry_succeeds:
+            on_structured_result(APPROVED)
+            return 0
+        return 1
+
+    monkeypatch.setattr(runner, "run_openhands", review)
+    started_at = time.time()
+
+    result = execute(merge_case)
+
+    (first_prompt, first_deadline, first_id), (retry_prompt, retry_deadline, retry_id) = (
+        attempts
+    )
+    window = merge_case.config.delegation_deadline_epoch - 60 - started_at
+    assert first_deadline - started_at == pytest.approx(window * 2 / 3, abs=5)
+    assert first_deadline < retry_deadline <= started_at + window
+    assert first_id == merge_case.config.conversation_id != retry_id
+    assert large_comment in first_prompt and large_comment not in retry_prompt
+    assert "ran out of time" not in first_prompt and "ran out of time" in retry_prompt
+    assert "SENPAI_CODE_REVIEW_RETRY pr=7" in capsys.readouterr().err
+    if retry_succeeds:
+        assert result["state"] == "experiment_merged"
+        assert merge_case.fake.pr["merged"] is True
+    else:
+        assert result["state"] == "merge_blocked"
+        assert "did not complete with a verdict" in result["reason"]
+        assert "compact retry" in result["reason"]
+        assert merge_case.fake.mutations == []
+
+
+def test_review_budgets_and_compacts_with_the_child_trigger(merge_case, monkeypatch):
+    # The reviewer runs on the smart profile, so a large trigger for the
+    # conversation that starts it must not size the reviewer's prompt.
+    merge_case.config = replace(
+        merge_case.config,
+        compaction_trigger_tokens=800_000,
+        child_compaction_trigger_tokens=60_000,
+    )
+    large_comment = "Earlier benchmark log. " + "y" * 20_000
+    merge_case.fake.comments.append(comment(2, large_comment))
+    reviews = []
+
+    def review(prompt, config, *, response_schema, on_structured_result):
+        reviews.append((prompt, config.compaction_trigger_tokens))
+        on_structured_result(APPROVED)
+        return 0
+
+    monkeypatch.setattr(runner, "run_openhands", review)
+
+    assert execute(merge_case)["state"] == "experiment_merged"
+    [(prompt, trigger_tokens)] = reviews
+    assert trigger_tokens == 60_000
+    assert large_comment not in prompt
+
+
+def test_non_blocking_notes_merge_and_are_published_with_the_approval(
+    merge_case, monkeypatch,
+):
+    noted = code_review.CodeQualityVerdict(
+        approved=True, review_summary="Focused change.", findings=[], notes=[NOTE],
+    )
+
+    def review(_prompt, _config, *, response_schema, on_structured_result):
+        on_structured_result(noted)
+        return 0
+
+    monkeypatch.setattr(runner, "run_openhands", review)
+
+    result = execute(merge_case)
+
+    assert result["state"] == "experiment_merged"
+    assert merge_case.fake.pr["merged"] is True
+    posted = merge_case.fake.comments[-1]["body"]
+    assert "**Verdict: Approved**" in posted
+    assert f"**Non-blocking notes**\n\n- {NOTE}" in posted
+    with pytest.raises(ValueError, match="at least one blocking finding"):
+        code_review.CodeQualityVerdict(
+            approved=False, review_summary="Only nits.", findings=[], notes=[NOTE],
+        )
+
+
+def test_review_must_be_complete_and_findings_name_their_file(merge_case, monkeypatch):
+    """In one campaign the reviewer found one class of problem per round, so a
+    PR went through twelve rejections with its deliverable unchanged."""
+
+    prompts = []
+
+    def review(prompt, _config, *, response_schema, on_structured_result):
+        prompts.append(prompt)
+        on_structured_result(REJECTED)
+        return 0
+
+    monkeypatch.setattr(runner, "run_openhands", review)
+
+    result = execute(merge_case)
+
+    assert result["state"] == "merge_blocked"
+    assert merge_case.fake.pr["merged"] is False
+    posted = merge_case.fake.comments[-1]["body"]
+    assert "**Verdict: Rejected**" in posted
+    assert f"- model.py: {FINDING_TEXT}" in posted
+    assert "This review must be complete." in prompts[0]
+    assert "each with the repository path it concerns" in prompts[0]
+    assert "confirm that each earlier finding is resolved" in prompts[0]
+    assert "Deliverable" not in prompts[0]
+
+
+def test_worker_reconciles_a_merge_completed_during_review(merge_case, monkeypatch):
+    def review(_prompt, _config, *, response_schema, on_structured_result):
+        merge_case.fake.pr.update(merged=True, state="closed", merge_commit_sha="merge-sha")
+        on_structured_result(APPROVED)
+        return 0
+
+    monkeypatch.setattr(runner, "run_openhands", review)
+
+    result = execute(merge_case)
+
+    assert result["state"] == "experiment_merged"
+    assert result["version"] == "merge-sha"
+    assert result["changed"] is False
+    assert merge_case.fake.mutations == []
+
+
 @pytest.mark.parametrize(
     ("verdict", "status", "remaining", "reason"),
     [
-        (REJECTED, 0, 600, FINDING),
+        (REJECTED, 0, 600, FINDING_TEXT),
         (None, 1, 600, "did not complete"),
         (RuntimeError("provider unavailable"), None, 600, "provider unavailable"),
         (None, None, -1, "insufficient time remains"),
@@ -308,7 +501,11 @@ def test_only_review_findings_are_posted_without_waking_the_student(
     assert reason in result["reason"]
     assert merge_case.fake.pr["merged"] is False
     if verdict is REJECTED:
-        assert reason in merge_case.fake.comments[-1]["body"]
+        body = merge_case.fake.comments[-1]["body"]
+        assert reason in body
+        assert body.split("\n\n", 1)[1].startswith("**Supervisor**\n\n---\n\n")
+        assert "Senpai Supervisor — merge review" in body
+        assert "**Verdict: Rejected**" in body
         assert result["feedback_url"] == merge_case.fake.comments[-1]["html_url"]
         assert [(method, path) for method, path, _body in merge_case.fake.mutations] == [
             ("POST", f"/repos/{REPO}/issues/7/comments"),
@@ -340,9 +537,10 @@ def test_only_review_findings_are_posted_without_waking_the_student(
         assert "feedback_url" not in result
 
 
+@pytest.mark.parametrize("verdict", [APPROVED, REJECTED], ids=["approved", "rejected"])
 @pytest.mark.parametrize("feedback_failure", ["permission", "head-moved"])
 def test_failed_feedback_preserves_review_reason_and_does_not_comment_on_new_head(
-    merge_case, monkeypatch, feedback_failure,
+    merge_case, monkeypatch, feedback_failure, verdict,
 ):
     original_request = merge_case.fake.request
 
@@ -357,16 +555,17 @@ def test_failed_feedback_preserves_review_reason_and_does_not_comment_on_new_hea
     def review(_prompt, _config, *, response_schema, on_structured_result):
         if feedback_failure == "head-moved":
             merge_case.fake.pr["head_sha"] = "d" * 40
-        on_structured_result(REJECTED)
+        on_structured_result(verdict)
         return 0
 
     monkeypatch.setattr(runner, "run_openhands", review)
 
     result = execute(merge_case)
 
-    assert result["state"] == "merge_blocked"
-    assert FINDING in result["reason"]
-    assert "feedback_error" in result
+    assert result["state"] in {"merge_blocked", "merge_failed"}
+    if verdict is REJECTED:
+        assert FINDING_TEXT in result["reason"]
+        assert "feedback_error" in result
     assert len(merge_case.fake.comments) == 1
     assert merge_case.fake.pr["merged"] is False
 
@@ -449,12 +648,15 @@ def test_worker_requires_native_structured_review_in_one_private_conversation(
             assert "FinishTool" not in agent.include_default_tools
             self.finish = resolve_tool(specs[0], self.state)[0]
             schema = self.finish.to_openai_tool()["function"]["parameters"]
-            assert {"approved", "review_summary", "findings"} <= set(schema["required"])
+            assert {"approved", "review_summary", "findings", "notes"} <= set(
+                schema["required"]
+            )
             fields = schema["properties"]
             assert fields["approved"]["type"] == "boolean"
             assert "complete" in fields["approved"]["description"]
             assert "actionable" in fields["review_summary"]["description"]
             assert "file or line" in fields["findings"]["description"]
+            assert "Non-blocking" in fields["notes"]["description"]
             self.agent = SimpleNamespace(tools_map={self.finish.name: self.finish})
 
         def send_message(self, prompt):
@@ -478,7 +680,7 @@ def test_worker_requires_native_structured_review_in_one_private_conversation(
                 if response_kind == "malformed-finish":
                     arguments["approved"] = "true"
                 elif response_kind == "inconsistent-finish":
-                    arguments["findings"] = [FINDING]
+                    arguments["findings"] = [FINDING.model_dump()]
                 action = self.finish.action_from_arguments(arguments)
                 tool_call = MessageToolCall(
                     id="review-finish", name=self.finish.name,
@@ -523,6 +725,13 @@ def test_worker_requires_native_structured_review_in_one_private_conversation(
     outcome = json.loads(published[0][1]["result"])
     if should_merge:
         assert outcome["state"] == "experiment_merged"
+        posted = merge_case.fake.comments[-1]["body"]
+        assert "**Verdict: Approved**" in posted
+        assert len(posted) <= 65_536
+        if len(review_summary) > 60_000:
+            assert "[Review text truncated" in posted
+        else:
+            assert review_summary in posted
     else:
         assert outcome["state"] in {"merge_blocked", "merge_failed"}
         reason = {

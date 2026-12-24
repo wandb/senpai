@@ -666,6 +666,21 @@ def test_source_bundle_ignores_replace_refs_and_replaces_poisoned_artifacts(
     assert (checkout / "tracked.txt").read_text() == "committed\n"
 
 
+def test_remote_training_rejects_declared_exit_codes(tmp_path, monkeypatch):
+    runtime, workspace, _snapshot_root = supervisor(tmp_path, monkeypatch)
+
+    with pytest.raises(ValueError, match="expected_exit_codes applies to runs supervised"):
+        runtime.run_training(
+            TrainingSpec(
+                argv=(sys.executable, "-c", "pass"),
+                cwd=workspace,
+                timeout_seconds=5,
+                expected_exit_codes=(0, 3),
+            )
+        )
+    runtime.close()
+
+
 def test_supervisor_allows_only_one_active_run_and_cancellation_deletes_remote(
     tmp_path,
     monkeypatch,
@@ -1606,4 +1621,24 @@ def test_blocked_live_pod_capture_does_not_delay_cancellation(tmp_path, monkeypa
         finish_capture.set()
         if cancellation.ident is not None:
             cancellation.join(5)
+        runtime.close()
+
+
+def test_a_remote_launch_whose_argv_names_an_untracked_file_is_refused(tmp_path, monkeypatch):
+    from senpai_agent.worktree_snapshot import WorktreeSnapshot
+
+    runtime, workspace, _snapshot_root = supervisor(tmp_path, monkeypatch)
+    worktree = WorktreeSnapshot("a" * 40, ("configs/sweep.yaml", "notes.md"), "b" * 40)
+
+    try:
+        for argv in (
+            ("python", "train.py", "--config", "configs/sweep.yaml"),
+            ("python", "train.py", "--config=configs/sweep.yaml"),
+        ):
+            with pytest.raises(ValueError, match="configs/sweep.yaml.*runs from HEAD"):
+                runtime.run_training(
+                    TrainingSpec(argv=argv, cwd=workspace, timeout_seconds=5),
+                    worktree=worktree,
+                )
+    finally:
         runtime.close()

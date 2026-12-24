@@ -106,6 +106,11 @@ Model-convertible types normally are `SystemPromptEvent`, `MessageEvent`,
 `ActionEvent`, `ObservationEvent`, `UserRejectObservation`, and `AgentErrorEvent`. Exclude
 `HookExecutionEvent` and other orchestration-only records.
 
+For OpenAI, count `ResponsesCompactionEvent` records on the active branch.
+Use `item_id` to identify the compaction and `llm_response_id` to locate the
+response. Exclude the event from model input. The event does not report
+the number of tokens removed.
+
 ## 5. Group responses and join usage
 
 Read `base_state.stats.usage_to_metrics.<usage-namespace>.token_usages[]`; discover the namespace, not
@@ -204,7 +209,7 @@ Add typed tools explicitly to prevent silent category changes.
 | `subagent_io` | `spawn_agents`, `await_agents`, `agent_status`, `cancel_agents`, `delegate_agent` | Subagent prompts/results |
 | `controller_user_events` | Human/controller/idle/research-base `MessageEvent` text | Human/controller |
 
-GitHub fallback tools: `get_prs`, `create_assignment`, `send_assignment_feedback`,
+GitHub fallback tools: `get_prs`, `create_assignment`, `sync_advisor_branch`, `send_assignment_feedback`,
 `repair_assignment_routing`, `merge_experiment`, `close_experiment`, `accept_result_on_current_base`,
 `request_assignment_revision`, `publish_advisor_branch`, `respond_to_human_issue`, `request_supervisor`.
 

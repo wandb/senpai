@@ -14,6 +14,7 @@ from .advisor import (
     CreateAssignmentExecutor,
     MergeExperimentExecutor,
     PublishAdvisorBranchExecutor,
+    SyncAdvisorBranchExecutor,
     RepairAssignmentRoutingExecutor,
     RequestAssignmentRevisionExecutor,
     SendAssignmentFeedbackExecutor,
@@ -28,6 +29,7 @@ from .contracts import (
     PostAssignmentCommentAction,
     PostPeerCommentAction,
     PublishAdvisorBranchAction,
+    SyncAdvisorBranchAction,
     PushExperimentCommitAction,
     RepairAssignmentRoutingAction,
     RequestAssignmentRevisionAction,
@@ -135,6 +137,23 @@ class CreateAssignmentTool(
         )
 
 
+class SyncAdvisorBranchTool(
+    ToolDefinition[SyncAdvisorBranchAction, GitHubMutationObservation]
+):
+    """Refresh the checkout's view of the advisor branch."""
+
+    @classmethod
+    def create(cls, runtime: GitHubToolRuntime) -> Sequence[Self]:
+        return _tool(
+            cls, SyncAdvisorBranchAction, "Sync advisor branch",
+            "Fetch the current advisor branch into this checkout, so it can see "
+            "commits merged through GitHub. Returns the remote head SHA. Run it "
+            "before rebasing local research commits or publishing, whenever the "
+            "branch may have moved.",
+            SyncAdvisorBranchExecutor(runtime),
+        )
+
+
 class PublishAdvisorBranchTool(
     ToolDefinition[PublishAdvisorBranchAction, GitHubMutationObservation]
 ):
@@ -160,15 +179,18 @@ class PushExperimentCommitTool(
         return _tool(
             cls, PushExperimentCommitAction, "Push experiment commit",
             "Push the exact current local commit (HEAD) to the existing GitHub branch for "
-            "this student's experiment PR. There must be no uncommitted changes. "
+            "this student's experiment PR. Tracked files must be committed; "
+            "untracked files may remain. "
             "The PR must be open and marked work in progress (status:wip). Supply "
             "the PR number, assignment ID, current instruction revision ID, "
             "current GitHub PR head and local Git commit identifiers (SHAs). "
             "The tool checks "
             "the assigned student, branch, base commit and current instructions; "
             "it refuses to overwrite other commits or push after a final experiment "
-            "result. It does not post a comment, submit a result, change PR "
-            "labels or draft state, remove a hold, or authorize training.",
+            "result. An abbreviated local_commit_sha is resolved in the worktree; "
+            "one that is not a commit is refused. It does not post a comment, "
+            "submit a result, change PR labels or draft state, remove a hold, or "
+            "authorize training.",
             PushExperimentCommitExecutor(runtime),
         )
 
@@ -199,7 +221,11 @@ class SendAssignmentFeedbackTool(
         return _tool(
             cls, SendAssignmentFeedbackAction, "Send assignment feedback",
             "Send a clarification, hold, question, or nudge to the current assignment "
-            "without changing its revision or routing state.",
+            "without changing its revision or routing state. If the PR head moved "
+            "since you read it, the guidance is posted against the live head and "
+            "the observation reports stale_head_sha. A PR already in status:review "
+            "takes request_assignment_revision, merge_experiment, or "
+            "close_experiment instead.",
             SendAssignmentFeedbackExecutor(runtime.workflow),
         )
 
@@ -314,7 +340,10 @@ class SubmitExperimentResultTool(
             cls, SubmitExperimentResultAction, "Submit experiment result",
             "Validate one terminal result against its current assignment and research "
             "base, lease-push result.commit_sha, then publish the typed result and "
-            "make the PR review-ready.",
+            "make the PR review-ready. Abbreviated SHAs are resolved in the worktree. "
+            "Every W&B run id, commit SHA and run state quoted in the result is "
+            "checked against W&B, the repository and the training records, and an "
+            "identifier no record accounts for is refused by name.",
             SubmitExperimentResultExecutor(runtime),
         )
 
@@ -332,7 +361,11 @@ class PostAssignmentCommentTool(
             "Post assignment comment",
             "Post or exactly replay one meaningful interim progress update, "
             "question, blocker, evidence item, or response on this student's "
-            "current assignment without pushing or changing workflow state.",
+            "current assignment without pushing or changing workflow state. "
+            "Every W&B run id, commit SHA and run state quoted in the comment is "
+            "checked against W&B, the repository and the training records; copy "
+            "identifiers from tool output, because one no record accounts for is "
+            "refused by name.",
             PostAssignmentCommentExecutor(runtime),
         )
 
@@ -350,7 +383,7 @@ class PostPeerCommentTool(
             "Post peer comment",
             "Post or exactly replay a question, finding, source reference, or reply "
             "on another student's open assignment PR on the same advisor base. "
-            "The runtime adds your student name and current PR link, then delivers "
+            "The runtime adds your student header and separator, then delivers "
             "the message to the assigned student without changing branches or PR state. "
             "Use your own assignment as the sender and the peer's PR as the target.",
             PostPeerCommentExecutor(runtime),

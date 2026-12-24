@@ -8,9 +8,12 @@ from pathlib import Path
 
 from openhands.sdk.tool import ToolDefinition
 
+from senpai_agent.github.http import GitHubReader
 from senpai_agent.github.workflow import GitHubWorkflow
+from senpai_agent.provenance import GitHubCommitLookup, IdentifierProvenance
 
 from .broadcast import BroadcastMessageTool
+from .fetch import FetchBranchTool
 from .definitions import (
     AcceptResultOnCurrentBaseTool,
     CloseExperimentTool,
@@ -20,6 +23,7 @@ from .definitions import (
     PostAssignmentCommentTool,
     PostPeerCommentTool,
     PublishAdvisorBranchTool,
+    SyncAdvisorBranchTool,
     PushExperimentCommitTool,
     RepairAssignmentRoutingTool,
     RequestAssignmentRevisionTool,
@@ -85,6 +89,25 @@ class GitHubWorkflowToolSet(
         elif workflow.role != role:
             raise ValueError("workflow role must match the GitHub tool role")
 
+        provenance = None
+        if role == "student":
+            # The training records live beside the GitHub state directory.
+            provenance = IdentifierProvenance(
+                workspace=Path(workspace),
+                training_dir=(
+                    Path(state_dir).parent / "training"
+                    if state_dir is not None
+                    else None
+                ),
+                wandb_entity=os.environ.get("WANDB_ENTITY", "").strip() or None,
+                wandb_project=os.environ.get("WANDB_PROJECT", "").strip() or None,
+                # Commits the worktree has not fetched resolve at the repository.
+                commit_lookup=(
+                    GitHubCommitLookup(workflow.repo, GitHubReader(git_token))
+                    if git_token is not None
+                    else None
+                ),
+            )
         runtime = GitHubToolRuntime(
             workflow=workflow,
             workspace=Path(workspace),
@@ -94,6 +117,7 @@ class GitHubWorkflowToolSet(
             student_names=configured_student_names(student_names),
             student_name=student_name or os.environ.get("STUDENT_NAME"),
             event_db_path=Path(event_db_path) if event_db_path is not None else None,
+            provenance=provenance,
         )
         if role == "advisor":
             runtime.assignment_base_branch()
@@ -116,6 +140,7 @@ class GitHubWorkflowToolSet(
         if role == "student":
             return (
                 *common,
+                *FetchBranchTool.create(runtime),
                 *PostAssignmentCommentTool.create(runtime),
                 *PostPeerCommentTool.create(runtime),
                 *BroadcastMessageTool.create(runtime),
@@ -124,7 +149,9 @@ class GitHubWorkflowToolSet(
             )
         return (
             *common,
+            *FetchBranchTool.create(runtime),
             *CreateAssignmentTool.create(runtime),
+            *SyncAdvisorBranchTool.create(runtime),
             *PublishAdvisorBranchTool.create(runtime),
             *RepairAssignmentRoutingTool.create(runtime),
             *SendAssignmentFeedbackTool.create(runtime),

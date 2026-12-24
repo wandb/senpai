@@ -6,6 +6,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# A new push to a pull request supersedes its running checks. Pushes to
+# branches and manual runs each get their own group and never cancel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -16,6 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.13", "3.14"]
+        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -33,17 +40,23 @@ jobs:
           uv venv --python "${{ matrix.python-version }}"
           uv pip install --python .venv/bin/python \
             pytest \
+            pytest-xdist \
             psutil \
             python-dotenv \
             simple-parsing \
             "wandb>=0.30.0" \
             "exa-py>=2.22.2" \
-            "litellm>=1.102.1" \
-            "binaryornot==0.4.4" \
+            "litellm>=1.108.3" \
             "weave>=0.53.11,<0.54" \
             "weave-openhands @ git+https://github.com/morganmcg1/weave-openhands.git@bdc58d4190c3df064fc3fe173de76c510bf15abf" \
-            "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@03b60423725411ad485b665009024b6444694cc7#subdirectory=openhands-sdk" \
-            "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@03b60423725411ad485b665009024b6444694cc7#subdirectory=openhands-tools"
+            "openhands-sdk @ git+https://github.com/morganmcg1/software-agent-sdk.git@7e275d6676df55b4fa7a3f80785eadf878653151#subdirectory=openhands-sdk" \
+            "openhands-tools @ git+https://github.com/morganmcg1/software-agent-sdk.git@7e275d6676df55b4fa7a3f80785eadf878653151#subdirectory=openhands-tools"
 
       - name: Test the complete control plane (no cluster)
-        run: .venv/bin/python -m pytest
+        run: |
+          # Test files split by name into two halves of about equal running time.
+          case "${{ matrix.shard }}" in
+            1) files='tests/test_[a-k]*.py' ;;
+            2) files='tests --ignore-glob=tests/test_[a-k]*.py' ;;
+          esac
+          .venv/bin/python -m pytest -n logical --durations=15 $files

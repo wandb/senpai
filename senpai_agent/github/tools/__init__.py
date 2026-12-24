@@ -16,6 +16,7 @@ from .contracts import (
     PostAssignmentCommentAction,
     PostPeerCommentAction,
     PublishAdvisorBranchAction,
+    SyncAdvisorBranchAction,
     PushExperimentCommitAction,
     RepairAssignmentRoutingAction,
     RequestAssignmentRevisionAction,
@@ -23,6 +24,7 @@ from .contracts import (
     SendAssignmentFeedbackAction,
     SubmitExperimentResultAction,
 )
+from .fetch import FetchBranchAction, FetchBranchObservation, FetchBranchTool
 from .definitions import (
     AcceptResultOnCurrentBaseTool,
     CloseExperimentTool,
@@ -32,6 +34,7 @@ from .definitions import (
     PostAssignmentCommentTool,
     PostPeerCommentTool,
     PublishAdvisorBranchTool,
+    SyncAdvisorBranchTool,
     PushExperimentCommitTool,
     RepairAssignmentRoutingTool,
     RequestAssignmentRevisionTool,
@@ -66,6 +69,9 @@ __all__ = (
     "CreateAssignmentTool",
     "CreateHumanIssueAction",
     "CreateHumanIssueTool",
+    "FetchBranchAction",
+    "FetchBranchObservation",
+    "FetchBranchTool",
     "GetPRsAction",
     "GetPRsObservation",
     "GetPRsTool",
@@ -81,7 +87,9 @@ __all__ = (
     "PostPeerCommentAction",
     "PostPeerCommentTool",
     "PublishAdvisorBranchAction",
+    "SyncAdvisorBranchAction",
     "PublishAdvisorBranchTool",
+    "SyncAdvisorBranchTool",
     "PushExperimentCommitAction",
     "PushExperimentCommitTool",
     "RepairAssignmentRoutingAction",

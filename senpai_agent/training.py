@@ -1,5 +1,6 @@
 import array
 import fcntl
+import math
 import os
 import re
 import select
@@ -16,25 +17,54 @@ from pathlib import Path
 from typing import BinaryIO, Literal
 
 import psutil
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from senpai_agent.worktree_snapshot import NAMED_PATHS, WorktreeSnapshot
 from senpai_agent.processes import signal_process_group, terminate_process_group
 
-# A redaction marker can truncate an ID, even when only its '<' has been read.
+# W&B prints a run's page as <host>/<entity>/<project>/runs/<id>, on wandb.ai
+# or a self-hosted instance, so only the path shape is checked; GitHub Actions
+# pages also end in /runs/<number>, so the project segment must not be
+# "actions". W&B also names the run's local directory
+# wandb/run-<date>_<time>-<id>. A redaction marker can truncate an ID, even
+# when only its '<' has been read.
+_WANDB_RUN_PREFIX_BYTES = (
+    rb"(?:https?://[^\s/]+(?:/[^\s/]+)*?/[^\s/]+/(?!actions/)[^\s/]+/runs/"
+    rb"|wandb/(?:offline-)?run-[0-9]{8}_[0-9]{6}-)"
+)
 _WANDB_RUN_URL_BYTES = re.compile(
-    rb"https?://wandb\.ai/[^/\s]+/[^/\s]+/runs/"
-    rb"([A-Za-z0-9_-]+)(?![A-Za-z0-9_<-])"
+    _WANDB_RUN_PREFIX_BYTES + rb"([A-Za-z0-9_-]+)(?![A-Za-z0-9_<-])"
 )
 _WANDB_COMPLETE_RUN_URL_BYTES = re.compile(
-    rb"https?://wandb\.ai/[^/\s]+/[^/\s]+/runs/"
-    rb"([A-Za-z0-9_-]+)(?=[^A-Za-z0-9_<-])"
+    _WANDB_RUN_PREFIX_BYTES + rb"([A-Za-z0-9_-]+)(?=[^A-Za-z0-9_<-])"
 )
 _LOG_READ_BYTES = 64 * 1024
 _WANDB_SCAN_OVERLAP_BYTES = 4096
 _ERROR_TAIL_BYTES = 8192
+_LAST_LINE_CHARS = 300
+# How stale a running record's elapsed time can be when its supervisor dies.
+_RUNNING_RECORD_REFRESH_SECONDS = 30
 
 
 TARGET_PYTHON_ENV = "SENPAI_TARGET_PYTHON_ENV"
+# How long a run's log may stop growing before its record flags a stall. A
+# paired A/B or null measurement session prints nothing for ten to twenty
+# minutes, so the default is half an hour; a launch sets its own value.
+LOG_STALL_ENV = "SENPAI_TRAINING_LOG_STALL_SECONDS"
+DEFAULT_LOG_STALL_SECONDS = 1800.0
+
+
+def log_stall_seconds(environment: Mapping[str, str] = os.environ) -> float:
+    """Read the watchdog interval after which a quiet log is reported."""
+
+    value = environment.get(LOG_STALL_ENV, "").strip()
+    try:
+        seconds = float(value) if value else DEFAULT_LOG_STALL_SECONDS
+    except ValueError as error:
+        raise RuntimeError(f"{LOG_STALL_ENV} must be a number of seconds") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise RuntimeError(f"{LOG_STALL_ENV} must be a positive number of seconds")
+    return seconds
 
 
 def target_python_environment(
@@ -115,6 +145,19 @@ def record_training_output(
             log.write(b"<secret-hidden>")
 
 
+def _read_tail(path: Path, size: int) -> str:
+    with path.open("rb") as file:
+        file.seek(max(0, os.fstat(file.fileno()).st_size - size))
+        return file.read().decode(errors="ignore")
+
+
+def _last_log_line(tail: bytes) -> str:
+    for line in reversed(tail.decode(errors="ignore").splitlines()):
+        if line.strip():
+            return line.strip()[-_LAST_LINE_CHARS:]
+    return ""
+
+
 class TrainingState(StrEnum):
     RUNNING = "running"
     FINISHED = "finished"
@@ -156,6 +199,23 @@ class TrainingSpec(BaseModel):
     argv: tuple[str, ...] = Field(min_length=1)
     cwd: Path
     timeout_seconds: int = Field(gt=0)
+    expected_exit_codes: tuple[int, ...] = Field(
+        default=(0,),
+        min_length=1,
+        description=(
+            "Exit codes that mean the process completed as designed, for example "
+            "[0, 3] for a gate that exits 3 when its check fails. Any other code "
+            "records the run as failed. Applies to runs supervised in this pod."
+        ),
+    )
+
+    @field_validator("expected_exit_codes")
+    @classmethod
+    def _designed_exit_codes(cls, codes: tuple[int, ...]) -> tuple[int, ...]:
+        # A clean exit is always a completed run, and a signal never is.
+        if 0 not in codes or any(not 0 <= code <= 255 for code in codes):
+            raise ValueError("expected_exit_codes must include 0 and lie within 0..255")
+        return codes
 
 
 class TrainingResult(BaseModel):
@@ -167,10 +227,16 @@ class TrainingResult(BaseModel):
     process_group_id: int | None = Field(default=None, gt=0)
     process_start_time: float | None = Field(default=None, gt=0)
     exit_code: int | None
+    # Exit codes the launch declared as completing the run as designed.
+    expected_exit_codes: tuple[int, ...] = (0,)
     elapsed_seconds: float
     log_path: str
     wandb_run_ids: tuple[str, ...] = ()
     error_tail: str = ""
+    # Epoch seconds of the log's last growth, set only while a running run's
+    # log has stopped growing for the supervisor's stall interval.
+    log_stalled_since: float | None = Field(default=None, gt=0)
+    last_log_line: str = ""
     started_at: float | None = Field(default=None, gt=0)
     deadline_at: float | None = Field(default=None, gt=0)
     kubernetes_spec: KubernetesTrainingSpec | None = None
@@ -181,6 +247,14 @@ class TrainingResult(BaseModel):
     kubernetes_pod_receipt: dict | None = None
     source_snapshot: str | None = None
     source_commit: str | None = None
+    # Commit of HEAD plus the untracked files present at launch, kept under
+    # refs/senpai/snapshots/<sha> in the assignment worktree; None when the
+    # worktree held no untracked files.
+    worktree_snapshot: str | None = None
+    # The first NAMED_PATHS untracked paths and how many there were; the
+    # snapshot commit's message holds them all.
+    untracked_paths: tuple[str, ...] = ()
+    untracked_count: int = 0
 
 
 def training_result_paths(state_dir: Path) -> Iterator[Path]:
@@ -203,11 +277,26 @@ class _ActiveTraining:
     started: float
     timeout_seconds: int
     log_path: Path
+    worktree: dict[str, object]
+    expected_exit_codes: tuple[int, ...] = (0,)
     cancelled: bool = False
     thread: threading.Thread | None = None
     output_thread: threading.Thread | None = None
     output_stop: threading.Event = field(default_factory=threading.Event)
     output_error: str | None = None
+
+
+def worktree_record_fields(worktree: WorktreeSnapshot | None) -> dict[str, object]:
+    """Return the result fields that name what the worktree held at launch."""
+
+    if worktree is None:
+        return {}
+    return {
+        "source_commit": worktree.head_sha,
+        "worktree_snapshot": worktree.snapshot_sha,
+        "untracked_paths": worktree.untracked_paths[:NAMED_PATHS],
+        "untracked_count": len(worktree.untracked_paths),
+    }
 
 
 class TrainingSupervisor:
@@ -217,39 +306,68 @@ class TrainingSupervisor:
         workspace: Path,
         state_dir: Path,
         terminate_grace_seconds: float = 10,
+        log_stall_seconds: float = DEFAULT_LOG_STALL_SECONDS,
     ):
+        if log_stall_seconds <= 0:
+            raise ValueError("log_stall_seconds must be positive")
         self.workspace = workspace.resolve()
         self.state_dir = state_dir.resolve()
         self.terminate_grace_seconds = terminate_grace_seconds
+        self.log_stall_seconds = log_stall_seconds
         self._lock = threading.Lock()
         self._active: dict[str, _ActiveTraining] = {}
+        # Set whenever a run's record changes in a way the student should hear
+        # about now. The controller waits on it instead of sleeping through its
+        # poll interval, and clears it before each poll.
+        self.wake = threading.Event()
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self._cancel_orphaned_runs()
+        self._recover_orphaned_runs()
 
-    def _cancel_orphaned_runs(self) -> None:
+    def _recover_orphaned_runs(self) -> None:
         for path in training_result_paths(self.state_dir):
             result = TrainingResult.model_validate_json(path.read_text())
-            if result.state is TrainingState.RUNNING:
-                process_was_terminated = self._terminate_recovered_process(result)
-                recovered = result.model_copy(
+            if result.state is not TrainingState.RUNNING:
+                continue
+            if self._terminate_recovered_process(result):
+                assert result.process_start_time is not None
+                state = TrainingState.CANCELLED
+                elapsed_seconds = time.time() - result.process_start_time
+                note = (
+                    "Training was still running after its supervisor "
+                    "restarted, so recovery stopped it."
+                )
+            else:
+                # The run ended with its supervisor, usually in a container
+                # restart. Its exit status died with it; its last refreshed
+                # record says how long it had been running.
+                state = TrainingState.FAILED
+                elapsed_seconds = result.elapsed_seconds
+                note = (
+                    "Training stopped when its supervisor restarted. It was "
+                    f"last recorded running {elapsed_seconds:.0f} s after it "
+                    "started; its exit status is unknown and no signal was sent."
+                )
+            try:
+                log_tail = _read_tail(Path(result.log_path), _ERROR_TAIL_BYTES).rstrip()
+            except OSError:
+                # A lost log must not keep the supervisor from starting.
+                log_tail = ""
+            self._write_result(
+                result.model_copy(
                     update={
-                        "state": TrainingState.CANCELLED,
-                        "error_tail": (
-                            "Training state was recovered after its "
-                            "supervisor restarted."
-                            if process_was_terminated
-                            else (
-                                "Training state was recovered after its "
-                                "supervisor restarted; its persisted process "
-                                "identity was no longer live, so no signal "
-                                "was sent."
-                            )
-                        ),
+                        "state": state,
+                        "elapsed_seconds": elapsed_seconds,
+                        "error_tail": f"{log_tail}\n{note}" if log_tail else note,
                     }
                 )
-                self._write_result(recovered)
+            )
 
-    def run_training(self, spec: TrainingSpec) -> TrainingResult:
+    def run_training(
+        self,
+        spec: TrainingSpec,
+        *,
+        worktree: WorktreeSnapshot | None = None,
+    ) -> TrainingResult:
         if isinstance(spec.argv, str) or not spec.argv:
             raise ValueError("argv must be a non-empty sequence, not a shell string")
         cwd = Path(spec.cwd).resolve()
@@ -257,6 +375,7 @@ class TrainingSupervisor:
             raise ValueError("training cwd must be inside the assignment workspace")
 
         training_id = str(uuid.uuid4())
+        worktree_fields = worktree_record_fields(worktree)
         log_path = self.state_dir / f"{training_id}.log"
         started = time.monotonic()
         log_path.touch()
@@ -283,8 +402,10 @@ class TrainingSupervisor:
             process_group_id=process_group_id,
             process_start_time=process_start_time,
             exit_code=None,
+            expected_exit_codes=spec.expected_exit_codes,
             elapsed_seconds=0,
             log_path=str(log_path),
+            **worktree_fields,
         )
         self._write_result(result)
         active = _ActiveTraining(
@@ -294,6 +415,8 @@ class TrainingSupervisor:
             started=started,
             timeout_seconds=spec.timeout_seconds,
             log_path=log_path,
+            worktree=worktree_fields,
+            expected_exit_codes=spec.expected_exit_codes,
         )
         thread = threading.Thread(
             target=self._monitor,
@@ -377,6 +500,10 @@ class TrainingSupervisor:
             active = self._active[training_id]
         run_ids: dict[str, None] = {}
         published_run_ids: tuple[str, ...] = ()
+        published_at = active.started
+        published_stalled_since: float | None = None
+        last_growth_at = active.started
+        last_growth_epoch = time.time()
         error_tail = b""
         scan_overlap = b""
         deadline = active.started + active.timeout_seconds
@@ -393,14 +520,30 @@ class TrainingSupervisor:
 
         with active.log_path.open("rb") as log:
             while True:
+                consumed = log.tell()
                 error_tail, scan_overlap = self._consume_log(
                     log,
                     error_tail,
                     scan_overlap,
                     run_ids,
                 )
+                now = time.monotonic()
+                if log.tell() != consumed:
+                    last_growth_at = now
+                    last_growth_epoch = time.time()
+                # Watchdog: a log that has stopped growing is reported with its
+                # last line, so a hung process is named instead of guessed at.
+                stalled_since = (
+                    last_growth_epoch
+                    if now - last_growth_at >= self.log_stall_seconds
+                    else None
+                )
                 discovered_run_ids = tuple(run_ids)
-                if discovered_run_ids != published_run_ids:
+                if (
+                    discovered_run_ids != published_run_ids
+                    or stalled_since != published_stalled_since
+                    or now - published_at >= _RUNNING_RECORD_REFRESH_SECONDS
+                ):
                     self._write_result(
                         TrainingResult(
                             training_id=training_id,
@@ -409,12 +552,20 @@ class TrainingSupervisor:
                             process_group_id=active.process_group_id,
                             process_start_time=active.process_start_time,
                             exit_code=None,
-                            elapsed_seconds=time.monotonic() - active.started,
+                            expected_exit_codes=active.expected_exit_codes,
+                            elapsed_seconds=now - active.started,
                             log_path=str(active.log_path),
                             wandb_run_ids=discovered_run_ids,
+                            log_stalled_since=stalled_since,
+                            last_log_line=_last_log_line(error_tail),
+                            **active.worktree,
                         )
                     )
+                    if stalled_since is not None and stalled_since != published_stalled_since:
+                        self.wake.set()
                     published_run_ids = discovered_run_ids
+                    published_stalled_since = stalled_since
+                    published_at = now
                 if active.cancelled or active.output_error is not None:
                     state = (
                         TrainingState.CANCELLED
@@ -435,7 +586,7 @@ class TrainingSupervisor:
                         if active.cancelled
                         else (
                             TrainingState.FINISHED
-                            if exit_code == 0
+                            if exit_code in active.expected_exit_codes
                             else TrainingState.FAILED
                         )
                     )
@@ -484,14 +635,19 @@ class TrainingSupervisor:
             process_group_id=active.process_group_id,
             process_start_time=active.process_start_time,
             exit_code=exit_code,
+            expected_exit_codes=active.expected_exit_codes,
             elapsed_seconds=time.monotonic() - active.started,
             log_path=str(active.log_path),
             wandb_run_ids=tuple(run_ids),
+            # A run that finished with a declared non-zero code keeps the tail
+            # that says why, as a gate that exits 3 on a failed check does.
             error_tail=(
                 error_tail.decode(errors="ignore")
-                if state is not TrainingState.FINISHED
+                if state is not TrainingState.FINISHED or exit_code != 0
                 else ""
             ),
+            last_log_line=_last_log_line(error_tail),
+            **active.worktree,
         )
         self._write_result(result)
         with self._lock:
@@ -585,3 +741,5 @@ class TrainingSupervisor:
         temporary = path.with_suffix(".tmp")
         temporary.write_text(result.model_dump_json(indent=2))
         temporary.replace(path)
+        if result.state is not TrainingState.RUNNING:
+            self.wake.set()

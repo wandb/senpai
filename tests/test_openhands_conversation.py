@@ -27,6 +27,11 @@ from senpai_agent.inbox import (
     DeliveryState,
     InboxTurnQuarantined,
     PersistentInbox,
+    strip_delivery_stamp,
+)
+from senpai_agent.inference_heartbeat import (
+    InferenceHeartbeat,
+    ModelRequestDeadlineExceeded,
 )
 from senpai_agent.openhands_runner import (
     graceful_interrupts,
@@ -112,14 +117,16 @@ def test_runtime_loads_explicit_assets_without_ambient_plugins(
     assert run_openhands("Inspect the project", config) == 0
 
     agent = captured["agent"]
+    assert {"FinishTool", "ThinkTool"} <= set(agent.include_default_tools)
     skills = {skill.name for skill in agent.agent_context.skills}
     assert {"research-check", "exa-search", "wandb-primary"} <= skills
     assert "ambient-only" not in skills
     assert "ambient" not in agent.mcp_config
     assert not marker.exists()
     if child:
+        # A child's terminal spec says it has no training tools.
         assert [(tool.name, tool.params) for tool in agent.tools] == [
-            ("senpai_terminal", {"role": "advisor"}),
+            ("senpai_terminal", {"role": "advisor", "child": True}),
         ]
         assert "research" in agent.mcp_config
 
@@ -160,7 +167,15 @@ def test_run_initializes_role_plugin_and_secrets_before_the_first_message(
             ]
 
         async def arun(self):
-            pass
+            retried = RuntimeError("provider requested a longer pause")
+            retried.headers = {"retry-after": "300"}
+            exhausted = LLMServiceUnavailableError("provider unavailable")
+            with pytest.raises(LLMServiceUnavailableError):
+                with self.agent.llm._request_scope():
+                    with self.agent.llm._request_scope():
+                        self.agent.llm.retry_listener(1, 5, retried)
+                        raise exhausted
+            captured["provider_failure"] = _provider_failure(exhausted, 1_700_000_000)
 
         def close(self):
             captured["closed"] = True
@@ -192,15 +207,7 @@ def test_run_initializes_role_plugin_and_secrets_before_the_first_message(
     assert captured["llm_type"] is runner.LLM
     assert captured["closed"] is True
 
-    retried = RuntimeError("provider requested a longer pause")
-    retried.headers = {"retry-after": "300"}
-    exhausted = LLMServiceUnavailableError("provider unavailable")
-    with pytest.raises(LLMServiceUnavailableError):
-        with captured["llm"]._request_scope():
-            with captured["llm"]._request_scope():
-                captured["llm"].retry_listener(1, 5, retried)
-                raise exhausted
-    assert _provider_failure(exhausted, 1_700_000_000).retry_after == 300
+    assert captured["provider_failure"].retry_after == 300
 
 
 def test_context_reset_preserves_history_and_starts_a_fresh_active_branch(
@@ -322,7 +329,7 @@ def test_provider_timeout_resumes_inference_without_resending_the_turn(
         inbox_turn_id=turn.turn_id,
     ) == 0
 
-    assert [message for message, _sender in sent] == [
+    assert [strip_delivery_stamp(message) for message, _sender in sent] == [
         "controller prompt",
         "first event",
     ]
@@ -653,7 +660,9 @@ def test_stalled_recovery_is_bounded_and_quarantined_with_the_full_brief(
     assert [name for name, _value in calls].count("navigate") == 1
     assert "complete initial controller context" in active[0].message
     assert "Conversation context recovery" in active[0].message
-    assert [event.message for event in active[1:]] == ["canonical event"]
+    assert [
+        strip_delivery_stamp(event.message) for event in active[1:]
+    ] == ["canonical event"]
 
     with pytest.raises(InboxTurnQuarantined, match="recovery budget exhausted"):
         turns.run(
@@ -963,7 +972,7 @@ def test_restart_after_recovery_commit_resets_before_delivering(tmp_path, monkey
     ) == 0
 
     assert [name for name, _value in calls[:3]] == ["navigate", "send", "send"]
-    assert [event.message for event in active] == [
+    assert [strip_delivery_stamp(event.message) for event in active] == [
         "recovery prompt",
         "canonical event",
     ]
@@ -1005,6 +1014,98 @@ def _child_result_conversation(reports, captured, *, rebuild_before_second=False
             captured["closed"] = True
 
     return FakeConversation
+
+
+def _finish_event(report: str, message: str):
+    from openhands.sdk.event import ActionEvent
+    from openhands.sdk.llm import MessageToolCall
+    from openhands.sdk.tool.builtins import FinishAction
+
+    action = FinishAction(message=message)
+    return ActionEvent(
+        thought=[TextContent(text=report)] if report else [],
+        action=action,
+        tool_name="finish",
+        tool_call_id="finish-1",
+        tool_call=MessageToolCall(
+            id="finish-1",
+            name="finish",
+            arguments=json.dumps(action.model_dump(mode="json")),
+            origin="completion",
+        ),
+        llm_response_id="response-1",
+    )
+
+
+REPORT = (
+    "## Critique\n\nThe ceiling rests on twins of the old structure.\n"
+    "Recommend one cheap measurement before any verdict."
+)
+
+
+@pytest.mark.parametrize(
+    ("thought", "message", "expected"),
+    [
+        (REPORT, "Report delivered above.", f"{REPORT}\n\n## Finish message\n\nReport delivered above."),
+        (REPORT, REPORT, REPORT),
+        (REPORT, f"{REPORT}\n\nDone.", f"{REPORT}\n\nDone."),
+        ("", "Short answer only.", "Short answer only."),
+    ],
+    ids=["report-in-thought", "repeated", "message-extends-thought", "no-thought"],
+)
+def test_final_result_includes_the_text_written_with_the_finish_call(
+    thought, message, expected,
+):
+    conversation = SimpleNamespace(
+        state=SimpleNamespace(view=SimpleNamespace(events=[
+            runner.MessageEvent(
+                source="user",
+                llm_message=Message(role="user", content=[TextContent(text="task")]),
+            ),
+            _finish_event(thought, message),
+        ])),
+    )
+
+    assert runner.final_agent_result(conversation) == expected
+
+
+def test_child_report_written_before_the_finish_call_reaches_the_parent(
+    tmp_path, monkeypatch, capsys,
+):
+    """Nine delegated reports were lost because only the finish message returned."""
+
+    captured = {}
+
+    class FakeConversation:
+        def __init__(self, **kwargs):
+            self.id = kwargs["conversation_id"]
+            captured["delete_on_close"] = kwargs["delete_on_close"]
+            self.state = SimpleNamespace(
+                execution_status=ConversationExecutionStatus.IDLE,
+                view=SimpleNamespace(events=[]),
+            )
+
+        def send_message(self, prompt):
+            captured.setdefault("prompts", []).append(prompt)
+
+        async def arun(self):
+            self.state.view.events.append(
+                _finish_event(REPORT, "Report delivered above.")
+            )
+            self.state.execution_status = ConversationExecutionStatus.FINISHED
+
+        def close(self):
+            captured["closed"] = True
+
+    monkeypatch.setattr(runner, "LocalConversation", FakeConversation)
+    monkeypatch.setattr(runner.LLM, "get_token_count", lambda *_args, **_kwargs: 100)
+    isolate_agent_discovery(monkeypatch, runner)
+    config = runtime_config(tmp_path, child=True)
+
+    assert run_openhands("critique the plan", config) == 0
+
+    result = _output_record(capsys.readouterr().out, "OPENHANDS_RESULT ")
+    assert result["result"] == f"{REPORT}\n\n## Finish message\n\nReport delivered above."
 
 
 def _output_record(output, prefix):
@@ -1322,7 +1423,7 @@ def test_conversation_and_credentials_are_cleaned_up_after_failures(
     monkeypatch.setattr(runner, "configure_delegation", delegation.append)
     requests = []
 
-    def request(client, _path, _options, *, headers=None):
+    def request(client, _path, _options, **_transport):
         requests.append(client.headers["x-api-key"])
         return {"results": []}
 
@@ -1393,6 +1494,7 @@ def test_runtime_credentials_remain_configured_through_lazy_tool_initialization(
             "get_prs",
             "get_pr_source",
             "create_human_issue",
+            "fetch_branch",
             "request_supervisor",
             "post_assignment_comment",
             "post_peer_comment",
@@ -1471,6 +1573,103 @@ def test_turn_activity_renews_the_inactivity_deadline():
     )
 
     assert not interrupted
+
+
+@pytest.mark.parametrize("request_delay", [0, 0.02])
+def test_request_deadline_cancels_inference_without_waiting_for_inactivity(request_delay):
+    states = []
+    heartbeat = InferenceHeartbeat(
+        lambda *state: states.append(state), timeout_seconds=0.02,
+    )
+    interrupts = []
+
+    class Conversation:
+        async def arun(self):
+            if request_delay:
+                await runner.asyncio.sleep(request_delay)
+            with heartbeat.request():
+                await runner.asyncio.Event().wait()
+
+        def interrupt(self):
+            interrupts.append(True)
+
+    async def run():
+        with pytest.raises(ModelRequestDeadlineExceeded):
+            await runner.asyncio.wait_for(
+                runner.arun_conversation(
+                    Conversation(), 3600, request_deadline=heartbeat.deadline,
+                ),
+                timeout=3,
+            )
+
+    try:
+        started = time.monotonic()
+        runner.asyncio.run(run())
+        assert time.monotonic() - started < 1.5
+        assert interrupts == [True]
+        # Keep the external watchdog armed while the caller closes the conversation.
+        assert heartbeat.deadline() is not None
+    finally:
+        heartbeat.close()
+    assert states[-1] == (None, None, None)
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_request_recovery_keeps_the_watchdog_armed_until_conversation_cleanup(
+    tmp_path, monkeypatch, close_fails,
+):
+    heartbeats = []
+    states = []
+
+    def heartbeat(*args, **kwargs):
+        instance = InferenceHeartbeat(*args, **kwargs)
+        heartbeats.append(instance)
+        return instance
+
+    class Conversation:
+        def __init__(self, agent, **kwargs):
+            self.agent = agent
+            self.id = kwargs["conversation_id"]
+            self.state = SimpleNamespace(
+                execution_status=ConversationExecutionStatus.RUNNING,
+            )
+
+        def send_message(self, _prompt):
+            pass
+
+        async def arun(self):
+            with self.agent.llm._request_scope():
+                await runner.asyncio.Event().wait()
+
+        def interrupt(self):
+            pass
+
+        def close(self):
+            assert heartbeats[0].deadline() is not None
+            if close_fails:
+                raise RuntimeError("executor cleanup failed")
+
+    monkeypatch.setattr(runner, "InferenceHeartbeat", heartbeat)
+    monkeypatch.setattr(runner, "LocalConversation", Conversation)
+    isolate_agent_discovery(monkeypatch, runner)
+    try:
+        expected = SystemExit if close_fails else ModelRequestDeadlineExceeded
+        message = "RuntimeError: executor cleanup failed" if close_fails else None
+        with pytest.raises(expected, match=message):
+            run_openhands(
+                "task", runtime_config(tmp_path, llm_timeout_seconds=1),
+                on_inference_state=lambda *state: states.append(state),
+            )
+        if close_fails:
+            # A fatal exit prevents the controller from retrying with a second
+            # publisher while incomplete cleanup still owns this deadline.
+            assert heartbeats[0].deadline() is not None
+            assert states[-1][2] is not None
+        else:
+            assert states[-1] == (None, None, None)
+    finally:
+        for instance in heartbeats:
+            instance.close()
 
 
 def test_startup_interrupt_is_a_normal_conversation_end():

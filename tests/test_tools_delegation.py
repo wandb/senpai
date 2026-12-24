@@ -14,7 +14,10 @@ from openhands.sdk.llm import Message, TextContent
 from openhands_support import runtime_config
 
 import senpai_agent.delegation as delegation_module
+from pydantic import ValidationError
+
 from senpai_agent.delegation import (
+    MAX_AWAIT_SECONDS,
     MODEL_TIER_TIMEOUT_SECONDS,
     AgentStatusAction,
     AgentStatusTool,
@@ -324,6 +327,7 @@ def config(tmp_path: Path, **updates) -> DelegationConfig:
         "frontier_api_key_env": "OPENAI_API_KEY",
         "frontier_api_key": "secret",
         "compaction_trigger_tokens": 200_000,
+        "compaction_trigger_events": 400,
         "github_repo": "acme/widgets",
         "github_trusted_actor": None,
         "role_file": tmp_path / "role.md",
@@ -506,6 +510,21 @@ def test_search_task_form_is_resolved_in_registry_and_child_request(tmp_path):
     )
 
 
+def test_await_timeout_cap_is_declared_in_the_schema_and_enforced(tmp_path):
+    """Nine advisor await_agents calls failed validation on timeouts above 300 s."""
+
+    field = AwaitAgentsAction.model_fields["timeout_seconds"]
+    _spawn, tool, _status, _cancel = tools(tmp_path, lambda _request: None)
+
+    assert f"at most {MAX_AWAIT_SECONDS} seconds" in field.description
+    assert f"at most {MAX_AWAIT_SECONDS} seconds" in tool.description
+    with pytest.raises(ValidationError, match=str(MAX_AWAIT_SECONDS)):
+        AwaitAgentsAction(task_ids=["task-1"], timeout_seconds=MAX_AWAIT_SECONDS + 1)
+    assert AwaitAgentsAction(
+        task_ids=["task-1"], timeout_seconds=MAX_AWAIT_SECONDS,
+    ).timeout_seconds == MAX_AWAIT_SECONDS
+
+
 def test_await_quorum_and_timeout_leave_unfinished_tasks_running(tmp_path):
     releases = [threading.Event() for _ in range(3)]
     children = []
@@ -647,6 +666,62 @@ def test_repeated_await_change_ignores_a_collected_terminal_sibling(tmp_path):
     assert repeated.changed_task_ids == []
     assert [task.status for task in repeated.tasks] == ["finished", "running"]
     assert repeated.waited_seconds >= 0.05
+    releases[1].set()
+
+
+def test_consecutive_timed_out_waits_report_differently(tmp_path):
+    releases = [threading.Event(), threading.Event()]
+    children = []
+
+    def factory(_request):
+        child = FakeChild(releases[len(children)])
+        children.append(child)
+        return child
+
+    spawn, await_tool, _status, _cancel = tools(tmp_path, factory)
+    parent = parent_conversation()
+    spawned = spawn(
+        SpawnAgentsAction(
+            batch_key="long-wait",
+            tasks=[
+                AgentTask(task="First", model="smart"),
+                AgentTask(task="Second", model="smart"),
+            ],
+        ),
+        parent,
+    )
+    task_ids = [task.task_id for task in spawned.tasks]
+    action = AwaitAgentsAction(task_ids=task_ids, timeout_seconds=0.05)
+
+    first = await_tool(action, parent)
+    second = await_tool(action, parent)
+
+    assert first.timed_out is True and second.timed_out is True
+    # The stuck detector compares whole observations: these must not match.
+    assert first.guidance != second.guidance
+    assert first.model_dump(exclude={"waited_seconds"}) != second.model_dump(
+        exclude={"waited_seconds"}
+    )
+    assert "keep running" in second.guidance
+    assert "timed-out wait 1 in a row" in first.guidance
+    assert "timed-out wait 2 in a row" in second.guidance
+    for task_id in task_ids:
+        assert f"{task_id} running for " in second.guidance
+    assert "record changed" in second.guidance
+    assert "log grew" in second.guidance or "bytes" not in second.guidance
+    assert "done" not in second.guidance  # no child output is quoted
+
+    releases[0].set()
+    satisfied = await_tool(
+        AwaitAgentsAction(task_ids=task_ids[:1], timeout_seconds=2), parent
+    )
+    assert satisfied.satisfied is True
+    assert "timed-out wait" not in satisfied.guidance
+
+    # A satisfied wait ends the run; the next timeout counts from one again.
+    third = await_tool(action, parent)
+    assert "timed-out wait 1 in a row" in third.guidance
+    assert f"{task_ids[0]} finished, record changed" in third.guidance
     releases[1].set()
 
 

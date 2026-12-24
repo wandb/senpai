@@ -15,7 +15,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,6 +25,11 @@ os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
 from senpai_agent.advisor import (
     AdvisorEventPump,
     advisor_conversation_id,
+)
+from senpai_agent.custom_openai import (
+    DEFAULT_MAX_OUTPUT_TOKENS as DEFAULT_CUSTOM_OPENAI_MAX_OUTPUT_TOKENS,
+    CustomOpenAIEndpoint,
+    served_model,
 )
 from senpai_agent.delegation import (
     MAX_DELEGATION_DEPTH,
@@ -67,8 +72,15 @@ WEAVE_PROJECT = initialize_weave_monitoring()
 
 from openhands.sdk import LLM, Agent, AgentContext, LocalConversation, Tool
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.conversation import ConversationExecutionStatus, ConversationState
-from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    MessageEvent,
+    ObservationEvent,
+    ResponsesCompactionEvent,
+)
+from openhands.sdk.event.condenser import Condensation
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.plugin import PluginSource
 from openhands.sdk.skills import (
@@ -82,7 +94,6 @@ from openhands.sdk.subagent import (
     discover_agents,
 )
 from openhands.tools.preset.default import (
-    get_default_condenser,
     get_default_tools,
     register_default_tools,
 )
@@ -92,12 +103,23 @@ from simple_parsing import ArgumentParser, field
 from simple_parsing.helpers import flag
 
 from senpai_agent.agent_markdown import read_agent_markdown, strip_spdx_header
+from senpai_agent.compaction import (
+    CONDENSER_KEEP_FIRST,
+    DEFAULT_COMPACTION_TRIGGER_EVENTS,
+    DEFAULT_COMPACTION_TRIGGER_TOKENS,
+    MIN_COMPACTION_TRIGGER_EVENTS,
+    MIN_COMPACTION_TRIGGER_TOKENS,
+)
 from senpai_agent.exa_tool import configure_exa_credentials
 from senpai_agent.github.tools import (
     clear_github_credentials,
     configure_github_credentials,
 )
-from senpai_agent.inference_heartbeat import InferenceHeartbeat
+from senpai_agent.inference_heartbeat import (
+    InferenceHeartbeat,
+    InferenceStateCallback,
+    ModelRequestDeadlineExceeded,
+)
 from senpai_agent.launch_context import LAUNCH_CONTEXT_ENV, decode_launch_context
 from senpai_agent.local_events import LocalEventStore
 from senpai_agent.openhands_security import disable_ambient_plugin_discovery
@@ -106,7 +128,14 @@ from senpai_agent.program_context import (
     PROGRAM_PATH_ENV,
     PROGRAM_SOURCE_COMMIT_ENV,
 )
+from senpai_agent.reasoning_effort import (
+    OPENAI_ASTRA_MODELS,
+    REASONING_EFFORTS,
+    openhands_reasoning_effort,
+    supports_openai_pro,
+)
 from senpai_agent.PROMPTS import (
+    COMPACTION_SUMMARY_PROMPT,
     DELEGATED_RESULT_SUMMARY_PROMPT,
     RECOVERED_ACTION_PROMPT,
     SUPERVISOR_ROLE_PROMPT,
@@ -128,16 +157,7 @@ DEFAULT_STUDENT_REASONING_EFFORT = "high"
 DEFAULT_SMART_REASONING_EFFORT = "xhigh"
 DEFAULT_FAST_REASONING_EFFORT = "medium"
 DEFAULT_FRONTIER_REASONING_EFFORT = "max"
-DEFAULT_COMPACTION_TRIGGER_TOKENS = 200_000
 WANDB_INFERENCE_BASE_URL = "https://api.inference.wandb.ai/v1"
-REASONING_EFFORTS = (
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "none",
-)
 SENPAI_AGENT_NAMES = ("bash-runner", "general-purpose", "explore", "search", "supervisor")
 SENPAI_AGENT_DIR_ENV = "SENPAI_AGENT_DIR"
 SOURCE_SENPAI_AGENT_DIR = Path(__file__).resolve().parents[1] / ".agents" / "agents"
@@ -182,6 +202,10 @@ class RunnerArgs:
         default=None,
         alias="--compaction-trigger-tokens",
     )
+    compaction_trigger_events: int | None = field(
+        default=None,
+        alias="--compaction-trigger-events",
+    )
     workspace: str | None = field(default=None, alias="--workspace")
     state_dir: str | None = field(default=None, alias="--state-dir")
     conversation_id: str | None = field(default=None, alias="--conversation-id")
@@ -221,6 +245,9 @@ class RunnerConfig:
     frontier_api_key: SecretStr
     frontier_reasoning_effort: str
     compaction_trigger_tokens: int
+    compaction_trigger_events: int
+    child_compaction_trigger_tokens: int
+    child_compaction_trigger_events: int
     workspace: Path
     state_dir: Path
     conversation_id: uuid.UUID
@@ -237,6 +264,7 @@ class RunnerConfig:
     wandb_entity: str | None = None
     wandb_project: str | None = None
     exa_api_key: SecretStr | None = None
+    custom_openai: CustomOpenAIEndpoint | None = None
     timeout_seconds: float = 7200
     llm_timeout_seconds: int = 5400
     llm_num_retries: int = 5
@@ -256,49 +284,8 @@ def parse_runner_args(argv: Sequence[str] | None = None) -> RunnerArgs:
     return parser.parse_args(argv).args
 
 
-def openhands_reasoning_effort(reasoning_effort: str, model: str) -> str:
-    provider, _, model_name = model.lower().partition("/")
-    supports_openai_pro = provider == "openai" and (
-        model_name in {"gpt-5.6", "gpt-6-astra"}
-        or model_name.startswith("gpt-5.6-")
-    )
-    if reasoning_effort not in REASONING_EFFORTS:
-        choices = ", ".join(REASONING_EFFORTS)
-        raise ValueError(
-            f"unsupported reasoning effort {reasoning_effort!r}; "
-            f"choose one of: {choices}"
-        )
-    if provider == "openai" and model_name == "gpt-6-astra" and reasoning_effort == "none":
-        raise ValueError(
-            f"reasoning effort {reasoning_effort!r} is unsupported for model {model!r}"
-        )
-    if provider == "wandb" and model_name == "zai-org/glm-5.2":
-        if reasoning_effort not in {"high", "max"}:
-            raise ValueError(
-                f"reasoning effort {reasoning_effort!r} is unsupported for "
-                f"model {model!r}; use 'high' or 'max'"
-            )
-        return reasoning_effort
-    if (
-        reasoning_effort == "max"
-        and provider != "anthropic"
-        and not supports_openai_pro
-    ):
-        raise ValueError(
-            f"reasoning effort {reasoning_effort!r} is unsupported for model "
-            f"{model!r}; "
-            "use an anthropic model, openai/gpt-5.6, openai/gpt-6-astra, "
-            "or select a lower effort"
-        )
-    return reasoning_effort
-
-
 def _uses_openai_pro_mode(model: str, reasoning_effort: str | None) -> bool:
-    return (
-        reasoning_effort is not None
-        and model.split("/", 1)[0].lower() == "openai"
-        and openhands_reasoning_effort(reasoning_effort, model) == "max"
-    )
+    return reasoning_effort == "max" and supports_openai_pro(model)
 
 
 def _openai_pro_reasoning(
@@ -327,6 +314,9 @@ def apply_reasoning_profile(llm: LLM) -> LLM:
         extra_body["reasoning"] = reasoning
     else:
         extra_body.pop("reasoning", None)
+    if model_provider(llm.model) == "custom_openai":
+        # Agent definitions can override the effort the endpoint configuration sent.
+        extra_body["reasoning_effort"] = reasoning_effort
     return llm.model_copy(
         update={
             "reasoning_effort": reasoning_effort,
@@ -381,11 +371,56 @@ def env_value(
     return parsed_value if parsed_value is not None else env.get(key, default)
 
 
+def compaction_setting(
+    env: Mapping[str, str],
+    key: str,
+    parsed_value: int | None,
+    *,
+    default: int,
+    minimum: int,
+) -> int:
+    """One compaction trigger: the option, else the environment, else the default."""
+    try:
+        value = int(env.get(key, default) if parsed_value is None else parsed_value)
+    except ValueError as error:
+        raise RuntimeError(f"{key} must be an integer") from error
+    if value < minimum:
+        raise RuntimeError(f"{key} must be at least {minimum}")
+    return value
+
+
 def resolve_api_key(env: Mapping[str, str], key_env: str) -> SecretStr:
     value = env.get(key_env)
     if not value:
         raise RuntimeError(f"{key_env} is required for the OpenHands runtime")
     return SecretStr(value)
+
+
+def custom_openai_endpoint(env: Mapping[str, str]) -> CustomOpenAIEndpoint:
+    try:
+        context_tokens = int(env.get("SENPAI_CUSTOM_OPENAI_CONTEXT_TOKENS", ""))
+        max_output_tokens = int(
+            env.get(
+                "SENPAI_CUSTOM_OPENAI_MAX_OUTPUT_TOKENS",
+                str(DEFAULT_CUSTOM_OPENAI_MAX_OUTPUT_TOKENS),
+            )
+        )
+    except ValueError as error:
+        raise RuntimeError(
+            "SENPAI_CUSTOM_OPENAI_CONTEXT_TOKENS and "
+            "SENPAI_CUSTOM_OPENAI_MAX_OUTPUT_TOKENS must be integers"
+        ) from error
+    try:
+        return CustomOpenAIEndpoint(
+            base_url=env.get("SENPAI_CUSTOM_OPENAI_BASE_URL", "").strip().rstrip("/"),
+            context_tokens=context_tokens,
+            max_output_tokens=max_output_tokens,
+            canonical_model=(
+                env.get("SENPAI_CUSTOM_OPENAI_CANONICAL_MODEL", "").strip() or None
+            ),
+        )
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
 
 
 def conversation_secrets(
@@ -714,23 +749,37 @@ def resolve_config(
         raise RuntimeError("Senpai LLM timeout settings must be numeric") from error
     if llm_timeout_seconds <= 0 or llm_num_retries <= 0:
         raise RuntimeError("Senpai LLM timeout and attempts must be positive")
-    try:
-        compaction_trigger_tokens = int(
-            args.compaction_trigger_tokens
-            if args.compaction_trigger_tokens is not None
-            else env.get(
-                "SENPAI_COMPACTION_TRIGGER_TOKENS",
-                str(DEFAULT_COMPACTION_TRIGGER_TOKENS),
-            )
-        )
-    except ValueError as error:
-        raise RuntimeError(
-            "SENPAI_COMPACTION_TRIGGER_TOKENS must be an integer"
-        ) from error
-    if compaction_trigger_tokens < 50_000:
-        raise RuntimeError(
-            "SENPAI_COMPACTION_TRIGGER_TOKENS must be at least 50000"
-        )
+    compaction_trigger_tokens = compaction_setting(
+        env,
+        "SENPAI_COMPACTION_TRIGGER_TOKENS",
+        args.compaction_trigger_tokens,
+        default=DEFAULT_COMPACTION_TRIGGER_TOKENS,
+        minimum=MIN_COMPACTION_TRIGGER_TOKENS,
+    )
+    compaction_trigger_events = compaction_setting(
+        env,
+        "SENPAI_COMPACTION_TRIGGER_EVENTS",
+        args.compaction_trigger_events,
+        default=DEFAULT_COMPACTION_TRIGGER_EVENTS,
+        minimum=MIN_COMPACTION_TRIGGER_EVENTS,
+    )
+    # Conversations on the shared smart, fast and frontier profiles: delegated
+    # children, the supervisor and the code reviewer. Without a separate
+    # setting they compact like the conversation that starts them.
+    child_compaction_trigger_tokens = compaction_setting(
+        env,
+        "SENPAI_CHILD_COMPACTION_TRIGGER_TOKENS",
+        None,
+        default=compaction_trigger_tokens,
+        minimum=MIN_COMPACTION_TRIGGER_TOKENS,
+    )
+    child_compaction_trigger_events = compaction_setting(
+        env,
+        "SENPAI_CHILD_COMPACTION_TRIGGER_EVENTS",
+        None,
+        default=compaction_trigger_events,
+        minimum=MIN_COMPACTION_TRIGGER_EVENTS,
+    )
     try:
         inbox_max_stalled_attempts = int(
             env.get(
@@ -933,6 +982,11 @@ def resolve_config(
         raise RuntimeError(
             "WANDB_ENTITY and WANDB_PROJECT are required for W&B Inference"
         )
+    try:
+        uses_custom_openai = served_model(models) is not None
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+    custom_openai = custom_openai_endpoint(env) if uses_custom_openai else None
 
     return RunnerConfig(
         max_turns=args.max_turns,
@@ -957,6 +1011,9 @@ def resolve_config(
         frontier_api_key=frontier_api_key,
         frontier_reasoning_effort=frontier_reasoning_effort,
         compaction_trigger_tokens=compaction_trigger_tokens,
+        compaction_trigger_events=compaction_trigger_events,
+        child_compaction_trigger_tokens=child_compaction_trigger_tokens,
+        child_compaction_trigger_events=child_compaction_trigger_events,
         workspace=workspace,
         state_dir=state_dir,
         conversation_id=(
@@ -1000,6 +1057,7 @@ def resolve_config(
         wandb_entity=wandb_entity,
         wandb_project=wandb_project,
         exa_api_key=exa_api_key,
+        custom_openai=custom_openai,
         timeout_seconds=timeout_seconds,
         llm_timeout_seconds=llm_timeout_seconds,
         llm_num_retries=llm_num_retries,
@@ -1079,7 +1137,7 @@ def prompt_cache_configuration(model: str) -> dict[str, object]:
     if provider == "anthropic" and "prompt_cache_ttl" in LLM.model_fields:
         return {"prompt_cache_ttl": "1h"}
     if provider == "openai":
-        if model_name.startswith("gpt-5.6") or model_name == "gpt-6-astra":
+        if model_name.startswith("gpt-5.6") or model_name in OPENAI_ASTRA_MODELS:
             return {
                 "prompt_cache_retention": None,
                 "responses_prompt_cache_breakpoint": True,
@@ -1105,7 +1163,8 @@ def openai_responses_configuration(
     model: str,
     reasoning_effort: str | None = None,
 ) -> dict[str, object]:
-    if model.split("/", 1)[0].lower() != "openai":
+    provider, _, model_name = model.lower().partition("/")
+    if provider != "openai":
         return {}
     configuration: dict[str, object] = {
         "api_mode": "responses",
@@ -1115,6 +1174,16 @@ def openai_responses_configuration(
         "responses_store": True,
         "responses_use_previous_response_id": True,
     }
+    if model_name in OPENAI_ASTRA_MODELS:
+        # LiteLLM's bundled catalog lacks GPT-6.3 Astra.
+        configuration.update(
+            max_input_tokens=922_000,
+            capability_overrides={
+                "supports_vision": True,
+                "supports_reasoning_effort": True,
+                "supports_sampling_params": False,
+            },
+        )
     if reasoning := _openai_pro_reasoning(model, reasoning_effort):
         configuration["litellm_extra_body"] = {
             "reasoning": reasoning,
@@ -1133,9 +1202,56 @@ def compaction_configuration(
     if provider == "anthropic":
         return {
             "anthropic_compact_threshold": trigger_tokens,
-            "anthropic_compaction_instructions": None,
+            "anthropic_compaction_instructions": COMPACTION_SUMMARY_PROMPT,
         }
     return {}
+
+
+def local_condenser(
+    llm: LLM,
+    *,
+    trigger_tokens: int,
+    trigger_events: int,
+) -> LLMSummarizingCondenser | None:
+    """The OpenHands condenser for a model without provider-native compaction.
+
+    OpenAI stored Responses and Anthropic compaction manage context on the
+    server, so those agents run without a condenser. Every other model gets
+    the summarizing condenser, which compacts when the counted input exceeds
+    the token trigger (or the model's input limit, if that is smaller) or
+    when the conversation view holds more than the event trigger. The view
+    holds only what the model sees; hook executions do not count.
+    """
+    if llm.responses_use_previous_response_id or llm.uses_anthropic_compaction():
+        return None
+    return LLMSummarizingCondenser(
+        llm=llm.model_copy(update={"usage_id": "senpai-condenser"}),
+        max_tokens=trigger_tokens,
+        max_size=trigger_events,
+        keep_first=CONDENSER_KEEP_FIRST,
+    )
+
+
+def custom_openai_configuration(
+    endpoint: CustomOpenAIEndpoint,
+    reasoning_effort: str,
+) -> dict[str, object]:
+    configuration: dict[str, object] = {
+        "api_mode": "chat",
+        "base_url": endpoint.base_url,
+        # LiteLLM drops a top-level effort for custom_openai, so send it in the body.
+        "capability_overrides": {
+            "supports_reasoning_effort": False,
+            "supports_responses_api": False,
+        },
+        "litellm_extra_body": {"reasoning_effort": reasoning_effort},
+        "max_input_tokens": endpoint.max_input_tokens,
+        "max_output_tokens": endpoint.max_output_tokens,
+    }
+    if endpoint.canonical_model:
+        # Selects OpenHands model features such as replaying reasoning_content.
+        configuration["model_canonical_name"] = endpoint.canonical_model
+    return configuration
 
 
 def model_runtime_configuration(
@@ -1145,8 +1261,13 @@ def model_runtime_configuration(
     compaction_trigger_tokens: int,
     wandb_entity: str | None = None,
     wandb_project: str | None = None,
+    custom_openai: CustomOpenAIEndpoint | None = None,
 ) -> dict[str, object]:
     """Merge provider options, including nested LiteLLM request fields."""
+    if model_provider(model) == "custom_openai":
+        if custom_openai is None:
+            raise ValueError("custom_openai models require an endpoint configuration")
+        return custom_openai_configuration(custom_openai, reasoning_effort)
     if model_provider(model) == "wandb":
         if not (wandb_entity and wandb_project):
             raise ValueError(
@@ -1175,6 +1296,21 @@ def model_runtime_configuration(
         return configuration
 
     configuration: dict[str, object] = {}
+    # The SDK now caps inferred outputs at 16,384 tokens. Keep the full
+    # generation budget on the direct profiles that support it.
+    if model.lower() in {
+        "openai/gpt-5.6",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-6-astra",
+        "openai/gpt-6.3-astra",
+        "anthropic/claude-opus-4-8",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-fable-5",
+        "anthropic/claude-fable-5-1",
+    }:
+        configuration["max_output_tokens"] = 128_000
     extra_body: dict[str, object] = {}
     for options in (
         prompt_cache_configuration(model),
@@ -1193,6 +1329,27 @@ def model_runtime_configuration(
 
 def local_event_db_path(config: RunnerConfig) -> Path:
     return config.state_dir / f"{config.role}-events.sqlite3"
+
+
+def log_compaction(event: object) -> None:
+    """Report compaction metadata without sending anything to the model."""
+
+    if isinstance(event, ResponsesCompactionEvent):
+        metadata = f"trigger=openai item_id={event.item_id}"
+    elif isinstance(event, Condensation):
+        metadata = "trigger=condenser"
+    elif isinstance(event, (ActionEvent, MessageEvent)):
+        message = event.llm_message if isinstance(event, MessageEvent) else event
+        if not message.anthropic_compaction_blocks:
+            return
+        metadata = "trigger=anthropic"
+    else:
+        return
+    print(
+        f"OPENHANDS_COMPACTION {metadata} event_id={event.id}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def scrub_model_credentials(
@@ -1227,7 +1384,7 @@ def build_main_tools(config: RunnerConfig) -> list[Tool]:
     ]
     tools.extend(
         (
-            Tool(name="senpai_terminal", params={"role": config.role}),
+            senpai_terminal_spec(config.role, child=config.child),
             Tool(
                 name="senpai_github",
                 params={
@@ -1251,6 +1408,13 @@ def build_main_tools(config: RunnerConfig) -> list[Tool]:
     if not config.child:
         tools.append(Tool(name="delegate_agent", params=delegation_params))
         tools.append(Tool(name="get_cluster_capacity"))
+    if config.role == "advisor" and not config.child:
+        tools.append(
+            Tool(
+                name="update_research_state",
+                params={"state_dir": str(config.state_dir)},
+            )
+        )
     tools.extend(
         Tool(name=name, params=delegation_params)
         for name in (
@@ -1266,13 +1430,23 @@ def build_main_tools(config: RunnerConfig) -> list[Tool]:
     return tools
 
 
-def senpai_terminal_tools(tools: Sequence[Tool], role: str) -> list[Tool]:
+def senpai_terminal_spec(role: str, *, child: bool) -> Tool:
+    """Spec the policy terminal; a main agent's persisted spec stays unchanged."""
+
+    params: dict[str, object] = {"role": role}
+    if child:
+        # A child subagent has no training tools, so its denials say so.
+        params["child"] = True
+    return Tool(name="senpai_terminal", params=params)
+
+
+def senpai_terminal_tools(
+    tools: Sequence[Tool], role: str, *, child: bool = False
+) -> list[Tool]:
     """Route a file-defined agent's terminal through Senpai's policy and target env."""
 
     return [
-        Tool(name="senpai_terminal", params={"role": role})
-        if tool.name == "terminal"
-        else tool
+        senpai_terminal_spec(role, child=child) if tool.name == "terminal" else tool
         for tool in tools
     ]
 
@@ -1286,6 +1460,8 @@ def supervisor_config(config: RunnerConfig) -> RunnerConfig:
         api_key_env=config.smart_api_key_env,
         api_key=config.smart_api_key,
         reasoning_effort=config.smart_reasoning_effort,
+        compaction_trigger_tokens=config.child_compaction_trigger_tokens,
+        compaction_trigger_events=config.child_compaction_trigger_events,
         github_token=None,
     )
 
@@ -1311,7 +1487,8 @@ def delegation_config(
         frontier_reasoning_effort=config.frontier_reasoning_effort,
         frontier_api_key_env=config.frontier_api_key_env,
         frontier_api_key=config.frontier_api_key.get_secret_value(),
-        compaction_trigger_tokens=config.compaction_trigger_tokens,
+        compaction_trigger_tokens=config.child_compaction_trigger_tokens,
+        compaction_trigger_events=config.child_compaction_trigger_events,
         github_repo=config.github_repo,
         github_trusted_actor=config.github_trusted_actor,
         role_file=config.role_file,
@@ -1361,8 +1538,9 @@ async def arun_conversation(
     *,
     started: Callable[[], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    request_deadline: Callable[[], float | None] | None = None,
 ) -> None:
-    """Run until completion or one full timeout passes without activity."""
+    """Bound inactivity and model requests, discovering new requests within 1s."""
 
     task = asyncio.create_task(conversation.arun())
 
@@ -1380,10 +1558,30 @@ async def arun_conversation(
         return
     deadline = time.monotonic() + timeout_seconds
     while True:
+        # The callback latches expiry; cancellation must use an earlier sample.
+        now = time.monotonic()
+        request_expires = request_deadline() if request_deadline is not None else None
+        if request_expires is not None and now >= request_expires:
+            print("SENPAI_LLM_REQUEST_DEADLINE", file=sys.stderr, flush=True)
+            error = ModelRequestDeadlineExceeded(
+                "model request exceeded its total wall-clock budget"
+            )
+            try:
+                await cancel_run()
+            except Exception as cleanup_error:
+                error.add_note(
+                    f"Request cancellation also failed: {type(cleanup_error).__name__}"
+                )
+            raise error
+        wake_at = deadline
+        if request_deadline is not None:
+            wake_at = min(wake_at, now + 1)
+            if request_expires is not None:
+                wake_at = min(wake_at, request_expires)
         try:
             await asyncio.wait_for(
                 asyncio.shield(task),
-                timeout=max(0, deadline - time.monotonic()),
+                timeout=max(0, wake_at - time.monotonic()),
             )
             return
         except asyncio.CancelledError:
@@ -1394,6 +1592,10 @@ async def arun_conversation(
             if task.done():
                 await task
                 return
+            if request_deadline is not None:
+                request_expires = request_deadline()
+                if request_expires is not None and time.monotonic() >= request_expires:
+                    continue
             renewed = (
                 activity() + timeout_seconds if activity is not None else deadline
             )
@@ -1430,6 +1632,8 @@ async def arun_steerable_conversation(
     timeout_seconds: float,
     activity: Callable[[], float] | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    *,
+    request_deadline: Callable[[], float | None] | None = None,
 ) -> None:
     while stop_requested is None or not stop_requested():
         if not pump.prepare_run():
@@ -1442,6 +1646,7 @@ async def arun_steerable_conversation(
             activity,
             started=pump.run_started,
             stop_requested=stop_requested,
+            request_deadline=request_deadline,
         )
         if not pump.finish_run():
             return
@@ -1453,6 +1658,8 @@ def run_steerable_conversation(
     timeout_seconds: float,
     activity: Callable[[], float] | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    *,
+    request_deadline: Callable[[], float | None] | None = None,
 ) -> None:
     asyncio.run(
         arun_steerable_conversation(
@@ -1461,6 +1668,7 @@ def run_steerable_conversation(
             timeout_seconds,
             activity,
             stop_requested,
+            request_deadline=request_deadline,
         )
     )
 
@@ -1541,8 +1749,30 @@ def final_agent_result(
         if isinstance(event, ActionEvent):
             message = getattr(event.action, "message", None)
             if isinstance(message, str) and message.strip():
-                return message.strip()
+                return _final_action_report(event, message)
     raise RuntimeError("child finished without a model-visible result")
+
+
+def _final_action_report(event: ActionEvent, message: str) -> str:
+    """Join the text written with the final action to that action's message.
+
+    A child often writes its report as the text before its finish call and
+    sends a one-line finish message such as "Report delivered above". Only
+    the message used to reach the parent, so the report was lost. A header
+    separates the two texts when both are returned.
+    """
+
+    message = message.strip()
+    thought = "\n".join(
+        content.text.strip()
+        for content in event.thought
+        if isinstance(content, TextContent) and content.text.strip()
+    ).strip()
+    if not thought or thought in message:
+        return message
+    if message in thought:
+        return thought
+    return f"{thought}\n\n## Finish message\n\n{message}"
 
 
 def _result_token_count(llm: LLM, result: str) -> int:
@@ -1672,9 +1902,7 @@ def run_openhands[ResponseT: BaseModel](
     on_activity: Callable[[], None] | None = None,
     response_schema: type[ResponseT] | None = None,
     on_structured_result: Callable[[ResponseT], None] | None = None,
-    on_inference_state: (
-        Callable[[float | None, float | None], None] | None
-    ) = None,
+    on_inference_state: InferenceStateCallback | None = None,
 ) -> int:
     if (inbox is None) != (inbox_turn_id is None):
         raise ValueError("inbox and inbox_turn_id must be provided together")
@@ -1698,6 +1926,7 @@ def run_openhands[ResponseT: BaseModel](
     file_agents = sanitized_agent_definitions(config.workspace)
     available_agents = [definition.name for definition in file_agents]
     project_skills = sanitized_project_skills(config.workspace)
+    os.environ["SENPAI_OPENHANDS_STATE_DIR"] = str(config.state_dir)
     os.environ["SENPAI_CONVERSATION_ID"] = config.conversation_id.hex
 
     print(
@@ -1716,6 +1945,13 @@ def run_openhands[ResponseT: BaseModel](
                 "frontier_model": config.frontier_model,
                 "frontier_reasoning_effort": config.frontier_reasoning_effort,
                 "compaction_trigger_tokens": config.compaction_trigger_tokens,
+                "compaction_trigger_events": config.compaction_trigger_events,
+                "child_compaction_trigger_tokens": (
+                    config.child_compaction_trigger_tokens
+                ),
+                "child_compaction_trigger_events": (
+                    config.child_compaction_trigger_events
+                ),
                 "prompt_cache": (
                     prompt_cache_configuration(config.model)
                     or {"provider_default": True}
@@ -1780,11 +2016,11 @@ def run_openhands[ResponseT: BaseModel](
         ) -> None:
             if error is not None:
                 retried_provider_errors.set((*retried_provider_errors.get(), error))
+                inference_heartbeat.record_retry(error)
 
-        inference_heartbeat = (
-            InferenceHeartbeat(on_inference_state)
-            if on_inference_state is not None
-            else None
+        inference_heartbeat = InferenceHeartbeat(
+            on_inference_state or (lambda *_state: None),
+            timeout_seconds=config.llm_timeout_seconds,
         )
 
         @contextmanager
@@ -1792,11 +2028,7 @@ def run_openhands[ResponseT: BaseModel](
             trace.get_current_span().set_attributes(model_trace_attributes())
             token = retried_provider_errors.set(())
             try:
-                with (
-                    inference_heartbeat.request()
-                    if inference_heartbeat is not None
-                    else nullcontext()
-                ):
+                with inference_heartbeat.request():
                     yield
             except Exception as error:
                 retried = (
@@ -1825,9 +2057,12 @@ def run_openhands[ResponseT: BaseModel](
                 compaction_trigger_tokens=config.compaction_trigger_tokens,
                 wandb_entity=config.wandb_entity,
                 wandb_project=config.wandb_project,
+                custom_openai=config.custom_openai,
             ),
         )
         llm.set_request_scope(model_request)
+        # Think is now opt-in. Keep the tools of saved agents.
+        builtin_tools = ["FinishTool", "ThinkTool"]
         if config.agent_name:
             definition = depth_aware_child_definition(
                 find_named_agent(config.agent_name, file_agents),
@@ -1841,7 +2076,10 @@ def run_openhands[ResponseT: BaseModel](
             agent = agent.model_copy(
                 update={
                     "llm": apply_reasoning_profile(agent.llm),
-                    "tools": senpai_terminal_tools(agent.tools, config.role),
+                    "include_default_tools": builtin_tools,
+                    "tools": senpai_terminal_tools(
+                        agent.tools, config.role, child=config.child
+                    ),
                     "agent_context": (
                         agent.agent_context or AgentContext()
                     ).model_copy(update={"skills": resolved_skills}),
@@ -1853,25 +2091,26 @@ def run_openhands[ResponseT: BaseModel](
                 project_skills,
             )
             agent = with_tool_concurrency(agent, MAX_PARALLEL_AGENTS)
-            if (
-                agent.llm.responses_use_previous_response_id
-                or agent.llm.uses_anthropic_compaction()
-            ):
-                agent = agent.model_copy(update={"condenser": None})
+            # The native loader attaches OpenHands' own small condenser.
+            agent = agent.model_copy(
+                update={
+                    "condenser": local_condenser(
+                        agent.llm,
+                        trigger_tokens=config.compaction_trigger_tokens,
+                        trigger_events=config.compaction_trigger_events,
+                    )
+                }
+            )
         else:
-            condenser = (
-                None
-                if (
-                    llm.responses_use_previous_response_id
-                    or llm.uses_anthropic_compaction()
-                )
-                else get_default_condenser(
-                    llm.model_copy(update={"usage_id": "senpai-condenser"})
-                )
+            condenser = local_condenser(
+                llm,
+                trigger_tokens=config.compaction_trigger_tokens,
+                trigger_events=config.compaction_trigger_events,
             )
             agent = Agent(
                 llm=llm,
                 tools=build_main_tools(config),
+                include_default_tools=builtin_tools,
                 agent_context=build_main_agent_context(
                     config.instructions,
                     project_skills,
@@ -1898,6 +2137,7 @@ def run_openhands[ResponseT: BaseModel](
             if on_activity is not None:
                 on_activity()
             print_event(event)
+            log_compaction(event)
 
         conversation = LocalConversation(
             agent=agent,
@@ -2009,6 +2249,7 @@ def run_openhands[ResponseT: BaseModel](
                                 config.timeout_seconds,
                                 lambda: last_activity,
                                 stop_requested,
+                                request_deadline=inference_heartbeat.deadline,
                             )
                 else:
                     assert run_deadline is not None
@@ -2041,6 +2282,9 @@ def run_openhands[ResponseT: BaseModel](
                 child_result,
                 run_deadline,
             )
+    except ModelRequestDeadlineExceeded as error:
+        error.retry_at = inference_heartbeat.expired_retry_at()
+        raise
     finally:
         primary_error = sys.exc_info()[1]
         if config.child and config.delegation_task_id and conversation is not None:
@@ -2064,13 +2308,18 @@ def run_openhands[ResponseT: BaseModel](
         configure_exa_credentials(None)
         configure_delegation(None)
         try:
-            if inference_heartbeat is not None:
-                inference_heartbeat.close()
             if conversation is not None:
                 conversation.close()
+            if inference_heartbeat is not None:
+                inference_heartbeat.close()
         except BaseException as error:
             if primary_error is None:
                 raise
+            if isinstance(primary_error, ModelRequestDeadlineExceeded):
+                raise SystemExit(
+                    "request deadline recovery could not close the conversation: "
+                    f"{type(error).__name__}: {error}"
+                ) from error
             primary_error.add_note(
                 f"Cleanup also failed: {type(error).__name__}: {error}"
             )

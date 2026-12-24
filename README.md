@@ -58,6 +58,7 @@ required when any configured model uses that provider:
 GITHUB_TOKEN=
 ANTHROPIC_API_KEY=
 OPENAI_API_KEY=
+CUSTOM_OPENAI_API_KEY=
 EXA_API_KEY=
 WANDB_API_KEY=
 ```
@@ -67,6 +68,7 @@ WANDB_API_KEY=
 | `GITHUB_TOKEN` | Target-repository Contents, Pull requests, and Issues read/write. A classic token with `repo` scope also works. GitHub CLI authentication is the fallback when this value is absent. |
 | `ANTHROPIC_API_KEY` | Required when an `anthropic/...` model is configured. Every default profile uses Anthropic. |
 | `OPENAI_API_KEY` | Required when an `openai/...` model is configured. |
+| `CUSTOM_OPENAI_API_KEY` | Required when a `custom_openai/...` model is configured. Senpai sends it as the bearer token to `custom_openai_base_url`. |
 | `EXA_API_KEY` | General-web and publication search through the credential-isolated `exa_search` tool. |
 | `WANDB_API_KEY` | Read/write access to the configured W&B entity and project. |
 
@@ -153,7 +155,8 @@ fast_model: anthropic/claude-sonnet-5
 fast_reasoning_effort: medium
 frontier_model: anthropic/claude-opus-5-5
 frontier_reasoning_effort: max
-compaction_trigger_tokens: 200000
+compaction_trigger_tokens: 600000
+compaction_trigger_events: 400
 
 pvc_claim_name: your-existing-pvc
 pvc_mount_path: /mnt/data
@@ -182,19 +185,105 @@ example, configure Claude Opus 5.5 as `anthropic/claude-opus-5-5`. Anthropic
 Sonnet 5 stays provider-native and is sent as `output_config.effort: max`; it
 does not enable OpenAI Pro mode.
 
-Use `openai/gpt-6-astra` for GPT-6 Astra. Senpai sends tool calls through
-Responses and preserves `low`, `medium`, `high`, `xhigh`, or `max`; Astra rejects
-`none`. As with GPT-5.6, `max` also enables OpenAI Pro mode. Astra uses the
-30-minute explicit cache, provider-native compaction, and its documented
-1,050,000-token total context and 128,000-token output limits. It does not send
-sampling parameters. Change the main and smart/fast/frontier profile models
-independently, retaining each profile's reasoning effort.
+Use `openai/gpt-6.3-astra` for GPT-6.3 Astra. It accepts `low`, `medium`,
+`high`, `xhigh`, and `max`. At `max`, GPT-6.3 Astra runs in standard mode.
+The older `openai/gpt-6-astra` and GPT-5.6 profiles use Pro mode at `max`.
+Both Astra profiles use stored Responses, explicit 30-minute prompt caching,
+and native compaction. They allow 922,000 input tokens and 128,000 output
+tokens in a 1,050,000-token context window.
 
-`compaction_trigger_tokens` sets the compaction limit. OpenAI and Anthropic
-apply it for their models; OpenHands handles compaction for other providers.
+`compaction_trigger_tokens` sets the compaction trigger, 600000 by default. OpenAI
+and Anthropic apply it natively for their models. Every other model, including
+`wandb/` and `custom_openai/` ones, uses the OpenHands summarizing condenser,
+which compacts when the counted input exceeds `compaction_trigger_tokens` (or
+the model's input limit, if that is smaller) or when the conversation view
+holds more than `compaction_trigger_events` events (default 400). The view
+holds what the model sees: the system prompt, messages, actions and
+observations; hook executions do not count. A condensation keeps the first four
+events and the most recent events that fit in half of whichever limit fired,
+the event window or the token cap. The default suits the default Claude models'
+1,000,000-token input. Set `compaction_trigger_tokens` below a smaller model's
+input limit so LiteLLM's approximate token count has room to err, for example
+160000 on a 196,608-token input limit; the launcher warns when it is not below
+a `custom_openai/` endpoint's limit.
+
+OpenAI compactions appear as `ResponsesCompactionEvent` entries in the
+conversation log. The advisor saves a snapshot with `update_research_state`
+and can search `$SENPAI_OPENHANDS_STATE_DIR/research-state.json` for exact
+identifiers and decisions. Compaction never queues the file as a new message.
+
+The advisor and students can compact at different sizes.
+`advisor_compaction_trigger_tokens` and `student_compaction_trigger_tokens`, and
+the matching `advisor_compaction_trigger_events` and
+`student_compaction_trigger_events`, set that role's own conversation. A role
+without its own value uses `compaction_trigger_tokens` or
+`compaction_trigger_events`. Agents on the smart, fast, and frontier profiles
+always use the shared values, whichever role starts them: delegated children,
+the merge supervisor, and its code reviewer, which also sizes its embedded diff
+and discussion from that token trigger. Those profiles run the same models in
+every pod, so a trigger sized for the advisor's window never reaches a smaller
+helper model. The launcher applies the minimums to each role's values. It warns
+about a `custom_openai/` input limit only for the settings that `custom_openai/`
+profiles use. This example runs the advisor on GPT-6.3 Astra alongside
+DeepSeek students and helpers.
+
+```yaml
+advisor_model: openai/gpt-6.3-astra
+frontier_model: openai/gpt-6.3-astra
+student_model: custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017
+student_reasoning_effort: xhigh
+smart_model: custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017
+smart_reasoning_effort: xhigh
+fast_model: custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017
+fast_reasoning_effort: low
+custom_openai_base_url: https://inference.example.ts.net/v1
+custom_openai_context_tokens: 262144     # 196,608-token input limit with the default output budget
+compaction_trigger_tokens: 160000        # students and every child agent
+advisor_compaction_trigger_tokens: 600000
+```
+
+The advisor compacts natively at 600,000 tokens of its 1,050,000-token window.
+Students and every child agent compact at 160,000, including the advisor's
+frontier children on Astra.
 
 If using W&B Inference use `wandb/` provider as the provider. For example `wandb/zai-org/GLM-5.2`, SENPAI
 uses `WANDB_API_KEY` for auth.
+
+For a self-hosted OpenAI-compatible chat-completions server, such as vLLM or
+SGLang, prefix the served model ID with `custom_openai/`. Every
+`custom_openai/` profile uses the same endpoint, served model, and
+`CUSTOM_OPENAI_API_KEY`:
+
+```yaml
+student_model: custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017
+student_reasoning_effort: xhigh
+fast_model: custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017
+fast_reasoning_effort: low
+custom_openai_base_url: https://inference.example.ts.net/v1
+custom_openai_context_tokens: 100000      # the server's --max-model-len
+custom_openai_max_output_tokens: 32768    # per request, including reasoning; default 65536
+custom_openai_canonical_model: deepseek/deepseek-v4.1-flash
+```
+
+Senpai sends the profile's effort as the request's top-level `reasoning_effort`
+and passes it through unchanged, so use values the server accepts. For example,
+DeepSeek V4.1 rejects `medium`. SGLang rejects a request when its input plus
+`max_tokens` exceeds the context window; vLLM shrinks `max_tokens` to fit.
+Senpai therefore limits input to
+`custom_openai_context_tokens - custom_openai_max_output_tokens`. OpenHands
+condenses history when its local token count passes that limit or the view
+passes 80 events, and again when the server rejects a request as too long,
+because the local count can differ from the server's. That input limit must be
+at least 16,384 tokens, the smallest window OpenHands accepts. Lower the default output
+budget of 65,536 for a server with a small window. `custom_openai_canonical_model`
+is optional. It selects OpenHands model features for the served model. For
+DeepSeek V4.1, `deepseek/deepseek-v4.1-flash` returns each turn's
+`reasoning_content` to the server between tool calls. Preflight lists the
+endpoint's `/models` from the launch machine. It checks that the configured
+model is served and, when the server reports `max_model_len`, that the context
+setting does not exceed it. It then sends a one-token chat request for each
+configured `custom_openai/` effort, so an effort the server rejects stops the
+launch.
 
 The defaults in `senpai.yaml` describe W&B's deployment and should not be copied unchanged into another environment. Every setting can also be overridden on the command line. `--tag` and `--target_repo_url` are required unless your chosen config file supplies them.
 
@@ -256,7 +345,11 @@ inputs and manifest requirements.
 Only the executor sidecar receives a projected Kubernetes token. Its socket
 broker accepts the reserved MPIJob, injects ownership, pod hardening, and an
 exact-commit bundle checkout, binds the W&B/source annotations, persists the
-created UID, and uses UID-preconditioned activation and deletion. Workloads are
+created UID, and uses UID-preconditioned activation and deletion. It caps every
+pod template's `activeDeadlineSeconds` at the workload's remaining time, because
+some clusters admit GPU pods outside a ReplicaSet only with a pod deadline. It
+also applies `--student_scheduler_name` and `--student_node_selector` to GPU
+worker pods. Workloads are
 created suspended, so a late ambiguous API request cannot start GPU pods. The
 model-facing student has no Kubernetes token or real `kubectl`; its
 `kubectl apply -f -` command is a validated socket proxy. A target launcher must
@@ -368,6 +461,55 @@ target-owned submitter, which follows the
 [remote training launcher contract](#remote-training-launcher-contract).
 Commit training code before running it; Senpai checks out that exact commit in
 the training pod. An empty `training_image` keeps the existing training behavior.
+
+### Build the student image on your own base image
+
+Use this image for many short GPU tasks in a specific environment. An example
+is kernel work against a competition's judge image. Each single-node student
+pod keeps its GPU. The student's terminal, tests, and training run in that
+environment. Use `training_image` for long training runs. Each run then starts
+in a new GPU pod, and other work can use the GPU between runs.
+`Dockerfile.student-on-base` installs Senpai
+beside the base image's software in its own Python 3.14 environment, without
+Senpai's copy of PyTorch. The student's target environment uses the base
+image's interpreter, `/usr/bin/python3` by default, and sees every package
+installed for it, including editable installs. When the base image keeps its
+packages in a virtual environment, set the `TARGET_PYTHON` build argument to
+that environment's interpreter, for example `/opt/sglang/bin/python3` in
+SGLang's images. Packages a student installs go into a separate environment under the
+student's home directory, where they take precedence over the base image's
+copies. Install them with `pip` or `python -m pip`; both reuse the base image's
+packages, while `uv pip` cannot see those packages and installs duplicates. When
+target code must match the base image exactly, as a judge's does, do not
+install a different version of a package the base image provides. The base
+image must be Debian or Ubuntu and must not already define UID or GID 10001.
+
+Build and publish the image yourself, from the Senpai revision you will
+launch, and keep it in your own registry: it is your target's image, not
+Senpai's. Senpai's CI builds `Dockerfile.student-on-base` on a small Debian
+base so it keeps working, but publishes nothing from it.
+
+```bash
+git clone https://github.com/wandb/senpai.git && cd senpai
+git checkout <the 40-character revision you will launch>
+docker build --file Dockerfile.student-on-base \
+  --build-arg BASE_IMAGE=<registry>/<image>@sha256:<base-digest> \
+  --build-arg TARGET_PYTHON=/usr/bin/python3 \
+  --build-arg SENPAI_SOURCE_REVISION="$(git rev-parse HEAD)" \
+  --tag <your-registry>/<your-image>:<tag> .
+docker push <your-registry>/<your-image>:<tag>
+```
+
+`SENPAI_SOURCE_REVISION` must be the revision you launch; a student pod
+refuses to start when the image's revision differs from `senpai_repo_revision`.
+Launch by digest, and name private registries in `image_pull_secrets` as for
+`training_image`:
+
+```yaml
+student_image: <your-registry>/<your-image>@sha256:<manifest-digest>
+senpai_repo_revision: <the 40-character revision you built from>
+advisor_image: ghcr.io/wandb/senpai-advisor:sha-<the same revision>
+```
 
 ### Advisory cluster capacity
 
@@ -511,6 +653,7 @@ flowchart LR
     D -->|revision| I
 ```
 
+0. `sync_advisor_branch` fetches the advisor branch into the advisor checkout. Merges happen through the GitHub API, so the checkout holds no credential and does not observe them on its own; the advisor runs this before basing an assignment on the branch, and before publishing so it can rebase local commits onto merged work. Authenticated Git stays in a disposable repository: the checkout receives the objects over a local file fetch and never a token.
 1. The advisor creates a falsifiable assignment with the exact required research-base SHA, baseline metrics, expected mechanism, implementation scope, and stopping rules.
 2. `create_assignment` creates the student branch and draft PR, embeds a typed assignment record, and applies the routing labels.
 3. The assigned student receives one OpenHands conversation for that assignment revision. New PR comments and reviews steer it after the current agent step.
@@ -540,7 +683,7 @@ When the advisor requires code on GitHub before training or review, use `push_ex
 - `assignment.expected_pr_head_sha`: the Git commit identifier (SHA) currently at the head of the GitHub PR.
 - `local_commit_sha`: the identifier of the exact current local commit (HEAD) to push.
 
-The tool checks the assigned student, branch, base commit and current instructions. It requires no uncommitted changes and refuses to overwrite other commits. After pushing, it verifies the new GitHub PR head and checks that the assignment record is unchanged. Retrying the same push is safe, even with the original pre-push PR head SHA.
+The tool checks the assigned student, branch, base commit and current instructions. It requires every tracked file to be committed (untracked files may stay) and refuses to overwrite other commits. After pushing, it verifies the new GitHub PR head and checks that the assignment record is unchanged. Retrying the same push is safe, even with the original pre-push PR head SHA.
 
 Pushing does not remove a hold or authorize training. The tool leaves comments, labels and draft state unchanged, and it does not submit a result. It rejects closed PRs and assignment revisions that already have a final experiment result. If the assignment changes during the push, the commit can reach GitHub before the final check fails. Read the current PR and assignment instructions before continuing; do not roll back the push or bypass the tool.
 
@@ -570,7 +713,22 @@ history and dirty work are preserved and reported once; an unchanged assignment
 reminder does not repeatedly wake the model, while changed refs, local work, or
 new feedback still do.
 
+A tool call whose arguments fail validation is answered with the failing field,
+the schema at that field, the tool's required fields and one valid example
+payload, for Senpai's tools and for the OpenHands terminal and file editor
+alike, so the next call can be corrected without guessing.
+
 `get_prs` returns complete PR bodies and discussions. Up to five PRs are returned in context by default; larger selections become a Markdown artifact outside the target checkout so long histories do not pollute the main conversation.
+
+`fetch_branch` lets a student or the advisor fetch one branch of the target
+repository, such as a PR's head branch or the advisor branch, into
+`refs/remotes/origin/<branch>` of its checkout without changing the checkout. The
+agent shells hold no GitHub credential, so `git fetch` and `git pull` are denied
+there with a pointer to this tool, as are `git ls-remote`, `git clone` and
+`git submodule update --remote` when they target `origin` (other repositories
+stay reachable by URL); the fetch runs with the controller's token in a disposable repository and
+the checkout receives the objects over a local file fetch, as `sync_advisor_branch`
+does for the advisor.
 
 `get_pr_source` lets advisors and students inspect private PR code using the
 runtime's credentials. Supply the exact PR base and head SHAs from `get_prs` to
@@ -584,12 +742,12 @@ explicitly; the tool does not silently truncate review evidence.
 
 ## Long-running training and monitoring
 
-Students do not start GPU work, stream logs, sleep, or poll through the terminal. Four typed tools make training a durable controller operation:
+Students do not start GPU work, stream logs, sleep, or poll through the terminal, and the terminal policy denies a GPU job detached with `nohup`, `setsid` or a trailing `&`. Four typed tools make training a durable controller operation:
 
 | Tool | Contract |
 |---|---|
-| `run_training` | Accepts structured `argv`, `cwd`, and a hard timeout. It requires a clean assignment worktree and supervises either a local process group or one broker-owned Kubernetes workload without blocking. It persists identity, logs, bounded errors, W&B run IDs, and terminal-state monitoring. |
-| `get_training_status` | Performs one bounded read of the latest persisted state, exit code, elapsed time, W&B run IDs, and error tail. |
+| `run_training` | Accepts structured `argv`, `cwd`, a hard timeout and `expected_exit_codes` (default `[0]`; a gate that exits 3 when its check fails declares `[0, 3]` so the run is recorded as finished, not failed; local runs only, a remote workload's Kubernetes condition decides). It refuses a worktree whose tracked files differ from `HEAD`, naming them; untracked files such as results, plots and scratch scripts do not block (ignored paths are neither named nor stored). It stores those files (up to 1 MiB each, 2,000 files and 64 MiB per snapshot; the rest are named only) in a snapshot commit whose parent is `HEAD` under `refs/senpai/snapshots/<sha>`, and records `source_commit`, `worktree_snapshot`, the first twenty `untracked_paths` and `untracked_count` in the run record and the observation. Snapshot refs accumulate for the life of the checkout, one per distinct worktree state, and appear in `git log --all`. A Kubernetes worker runs from `HEAD` without the untracked files; a remote launch whose `argv` names one is refused. It supervises either a local process group or one broker-owned Kubernetes workload without blocking. It persists identity, logs, bounded errors, W&B run IDs, and terminal-state monitoring. A run's terminal state wakes the student's controller at once instead of at its next poll tick. A local run whose log stops growing for `SENPAI_TRAINING_LOG_STALL_SECONDS` (default 1800, set per launch with `--training_log_stall_seconds`) is flagged in its record with its last log line, which `get_training_status` returns masked, and raises one informational `log_stalled` monitor signal per stall; the signal says that a quiet measurement session is normal and asks for GPU utilisation and the run's expected duration to be checked before it is cancelled. |
+| `get_training_status` | Reads the latest persisted state, exit code, elapsed time, W&B run IDs, and error tail. With `wait_seconds` (up to 600) it waits inside the call until the run reaches a terminal state, polling the record once a second, and returns early when the conversation is interrupted. A repeat call on a run reported running less than 60 s ago waits out the remainder, so a status loop cannot spin faster than once a minute; every running record carries a `status_note` that says to finish the turn or pass `wait_seconds`. Run IDs are read from the run's own output: any W&B host's run page URL and the local `wandb/run-…` directory name. |
 | `monitor_training` | Adds a W&B metric, minimize/maximize direction, `lte`, `gte`, `improved_by`, or `regressed_by` gates, a poll interval, and stale-update detection. It cannot disable terminal wakes. |
 | `cancel_training` | Stops the local process group through TERM/KILL or deletes the remote workload by its UID, waits for a durable terminal state, and retires its monitor. |
 
@@ -607,7 +765,11 @@ A run that disappears after reporting a metric also remains a hard failure.
 
 Controller process and container restarts within the same Pod preserve completed
 OpenHands events. Local processes are terminated rather than adopted under
-unverifiable identity. Kubernetes workloads are re-adopted only by their
+unverifiable identity. A local run that ended with its controller is recorded
+as `failed` with an unknown exit code, its log tail, and the elapsed time from
+its last running record, which is refreshed every 30 seconds. A run still
+alive under its verified identity is stopped and recorded as `cancelled`.
+Kubernetes workloads are re-adopted only by their
 persisted UID and broker-injected ownership; the original student conversation
 receives the persisted terminal outcome. Recovery requires retained state and
 the same controller Pod UID. Replacing the Pod is not a supported recovery path;
@@ -664,7 +826,12 @@ The broker replaces all target `initContainers` with its fixed bundle checkout
 at `/workspace` and removes pod-template annotations. Put required target setup
 in the image or main command. Target pod labels and scheduling constraints are
 preserved, except for Senpai ownership labels and the reserved
-`senpai-training-role` label. Preserved labels can still affect configured
+`senpai-training-role` label. On GPU worker pods, a configured
+`--student_scheduler_name` replaces the target's scheduler and
+`--student_node_selector` keys replace the target's values for those keys.
+Every pod template's `activeDeadlineSeconds` is capped at the workload deadline;
+a shorter target value is kept.
+Preserved labels can still affect configured
 [admission webhooks](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-objectselector)
 and [network policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/#the-networkpolicy-resource).
 Operators must not treat target-controlled labels as a trust boundary.
@@ -685,6 +852,11 @@ student pod. Stop active training and let other helpers finish first. The
 [Supervisor](.agents/agents/supervisor.md) also performs final merge reviews.
 It receives the research program, failure details and selected PR discussions,
 without inherited conversation history, and returns actionable feedback.
+Each completed merge review of a current, open PR posts a comment labeled
+"Senpai Supervisor — merge review" with its verdict, summary, and reviewed commits. Approval comments
+must publish successfully before merging. Review comments do not wake the student.
+Each finding names the file it concerns, and a review reports every blocking
+finding at once so that one revision can resolve them all.
 
 This LLM agent is separate from the process and training supervisors. A student
 can request a Supervisor that executes code on the advisor's checkout. The
@@ -846,13 +1018,15 @@ controller
 The controller owns cadence, durable events, conversation selection, verified GitHub operations, process supervision, and monitoring. OpenHands owns research judgment, code changes, and evidence interpretation.
 
 - The advisor keeps one conversation UUID across restarts, recovery, and quarantine.
-- A student uses one UUID per assignment revision; feedback, monitor events, and child-task results resume that exact conversation.
+- A student uses one UUID per assignment revision; feedback, monitor events, and child-task results resume that exact conversation. A new assignment revision, or a new assignment PR, takes over active training from the assignment it supersedes, and a superseded conversation's turn is told to finish. A student without local state, such as a replaced pod, starts the current revision directly instead of replaying earlier revisions' feedback.
 - Still-actionable GitHub state is re-delivered on the configured reminder cadence, which defaults to at least ten minutes even when GitHub is polled more frequently. Human Issue and PR comment versions are retained across failed or interrupted turns and are never delivered again after successful acknowledgement. New trusted text creates a new version; a changed Human Issue title also creates a new version. `research_base_changed` and student assignment comments are also delivered once per exact event version. Immediate post-turn polls deliver changed state but not timed reminders, so a successful research-only turn cannot enter a no-sleep reminder loop. `research_base_changed` is keyed by assignment, revision, PR head, and the exact required/current base pair; each identity or base movement requires a new decision. Merge repeats the live-base check immediately before its mutation, while external base writers still require strict up-to-date branch protection or a merge queue for an atomic guarantee.
-- Each model request has a hard 90-minute ceiling. OpenHands uses five attempts with 8/16/32/64-second waits (`SENPAI_LLM_NUM_RETRIES`). Foreground terminal calls return within ten minutes, delegated children retain hard 20/60/120-minute tier limits, and root turns use a two-hour inactivity lease renewed by OpenHands events. Two consecutive failed turns end the controller. The supervisor cleans up its descendants and exits. Kubernetes, Docker with a restart policy, or another external process manager must restart the complete entrypoint to recreate the consumed credential handoffs.
+- Each controller model request has a total budget, defaulting to 90 minutes (`SENPAI_LLM_TIMEOUT_SECONDS`). This budget includes OpenHands' five attempts and their 8/16/32/64-second waits (`SENPAI_LLM_NUM_RETRIES`). Neither local inference heartbeats nor other OpenHands activity extend the fixed deadline. The runner discovers new requests within one second and interrupts an expired request. After successful conversation cleanup, the controller preserves the turn behind its provider cooldown without refunding its inference-start or no-progress budgets. This recovery leaves background training and delegated children running. The request watchdog uses the configured budget. It does not diagnose provider silence before that budget expires. The root inactivity timeout can end a request earlier. Set that timeout longer than the request budget if a request must be allowed to use its full budget. A local heartbeat proves that the publisher is running; it does not prove provider progress.
+- If request cancellation or conversation cleanup remains stuck for 60 seconds after the request deadline, the supervisor and `/healthz` treat the worker as overdue independently of the root turn's inactivity lease. The supervisor detects expiry on its next poll and applies its existing bounded TERM/KILL cleanup, which also terminates the worker's descendants. Cleanup that raises after request expiry ends the worker instead of starting another inference. Kubernetes, Docker with a restart policy, or another external process manager must restart the complete entrypoint to recreate the consumed credential handoffs. Foreground terminal calls return within ten minutes, delegated children retain hard 20/60/120-minute tier limits, and root turns use a two-hour inactivity lease renewed by OpenHands events. Two consecutive ordinary failed turns end the controller.
 - Every input follows one durable `pending -> delivered -> processed` inbox. Authenticated human Issues and PR comments are the interrupt tier: tools get up to 60 seconds to finish before the active run is interrupted and resumed, even when its inbox batch is full. Student assignments and trusted PR feedback share a FIFO queue tier; feedback waits for the next completed agent step without cancelling it. Ordinary events remain FIFO. Turn formation and non-human attachments are bounded to 16 events or 64 KiB; prioritized overflow leads the next turn.
 - A completed tool observation renews the three-attempt no-progress budget; timeout, error, interruption, state, and delivery events do not. Thirty-six inference starts on one branch are a separate restart backstop and do not limit one productive run. Either exhausted budget triggers bounded canonical fresh-branch recovery; exhausting recovery quarantines the turn and reports it on every controller start. An authenticated human instruction or a verified `supervisor_recovered` event reopens quarantine and resets both budgets; trusted PR feedback stays pending. A persisted final response is reconciled even if cancellation left the SDK status paused. `SENPAI_INBOX_MAX_STALLED_ATTEMPTS` and `SENPAI_INBOX_MAX_RECOVERY_GENERATIONS` configure recovery.
 - Typed context/history failures use durable bounded fresh-branch recovery. Exhausted transient provider failures preserve the turn and its budgets behind durable 30/60/120/240/300-second cooldowns with jitter and `Retry-After` while mailbox polling continues; permanent provider errors fail immediately.
 - On restart, an incomplete persisted tool action is rejected rather than replayed implicitly. A checked-out assignment branch that was deliberately rebased or extended locally is preserved and surfaced to its existing student conversation for explicit reconciliation.
+- An expired model request consumes its persisted inference-start budget; restarting the container does not refund that attempt. Repeated starts without completed tool progress reach bounded recovery and then quarantine. A persisted final response is reconciled before inference resumes. Terminating the local worker cannot guarantee that the provider cancels an accepted request or stops billing it. These recovery guarantees require the same saved state: a container restart preserves pod-local `emptyDir` data, but replacing the Pod loses it. Back up that state before a Pod replacement.
 - The complete OpenHands event log remains locally searchable. Senpai does not prune conversation directories; operators own retention.
 - Student state may be ephemeral because the branch, PR, typed result, W&B runs, and Weave trace are the durable handoff.
 - Explicit project skills remain available through OpenHands skill context. Repository `AGENTS.md`, `AGENT.md`, and `CLAUDE.md` instruction files are reserved for human-facing development tools and are not loaded as Senpai project context.
@@ -865,8 +1039,8 @@ remote URLs, hooks, Git configuration, and proxy settings. Assignment creation
 fetches only the base commit and tree; replay fetches one generation of parents
 to verify the existing assignment. The advisor checkout keeps its shallow boundary.
 Publication checks the exact local commit and remote head, then uses a remote
-lease. It publishes that commit even if the worktree has uncommitted changes;
-training still requires a clean worktree. After verified publication, it refreshes
+lease. Publication and training both require every tracked file to be
+committed; untracked files do not block either. After verified publication, it refreshes
 the checkout's local record of the remote branch, so Git status reflects the push.
 This also repairs stale records on retry and preserves concurrent updates to that
 record. The working branch and files stay in the same checkout. Bootstrap retains
@@ -882,8 +1056,11 @@ Useful launch controls:
 - `--names frieren,fern` selects stable students; otherwise use `--n_students` and `--student_prefix`.
 - `--nodes_per_student` and `--gpus_per_student_node` set the supervised worker topology; `--cpu_per_gpu` and `--memory_gi_per_gpu` bind its worker resources.
 - `--controller_node_selector key=value` optionally constrains advisor and multi-node controller placement; the portable default leaves placement unconstrained.
+- `--student_node_selector key=value` and `--student_scheduler_name NAME` place the GPU pods students train in, for example `gpu.nvidia.com/class=H200` and `binpack-scheduler`. Single-node students apply them to their own pod. With remote training, the executor applies them to every GPU worker pod, and the CPU controller keeps `--controller_node_selector` and the default scheduler. The capacity observer does not inherit them; set `--capacity_node_selector` to the same values.
+- `--agent_pod_labels key=value` adds labels to advisor and student pods, for example to match a NetworkPolicy that admits model-endpoint callers. `--agent_host_aliases ip=hostname` adds `/etc/hosts` entries to the same pods, for example to route a private endpoint's hostname to an in-cluster relay while TLS still verifies that hostname.
 - `--timeout_minutes` sets the launch-context wall-clock policy and the broker's hard ceiling for remote training. Local training enforces the timeout requested in `run_training`. `--max_epochs` sets the agent-facing epoch policy.
 - `--poll_interval_s` and `--poll_jitter_s` control idle GitHub cadence without teaching the model to poll.
+- `--training_log_stall_seconds` sets how long a student's local training log may stop growing before the student receives an informational `log_stalled` signal (default 1800). Paired A/B and null measurement sessions are quiet for ten to twenty minutes; raise it for targets whose runs are quieter.
 - `--gh_history_scope branch` keeps normal advisor-branch memory, `fresh` creates a shallow ablation checkout, and `repo` exposes full repository history. The launch prompt records this scope; `repo` permits inspecting and learning from other PRs and branches in the target repository. Writes remain limited to the advisor branch and assigned student PR branches. Unrelated experiment runs and historical results still require an explicit human reference.
 - `--extra_instructions` accepts optional human operator guidance as a Markdown file or literal user context.
 - `human_issues: false` disables GitHub Issue polling for isolated launches.

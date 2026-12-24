@@ -31,6 +31,8 @@ ADVISOR_GITHUB_TOOLS = {
     "respond_to_human_issue",
     "request_supervisor",
     "create_assignment",
+    "fetch_branch",
+    "sync_advisor_branch",
     "publish_advisor_branch",
     "repair_assignment_routing",
     "send_assignment_feedback",
@@ -43,6 +45,7 @@ STUDENT_GITHUB_TOOLS = {
     "get_prs",
     "get_pr_source",
     "create_human_issue",
+    "fetch_branch",
     "post_assignment_comment",
     "post_peer_comment",
     "broadcast_message",
@@ -162,9 +165,9 @@ def test_both_roles_open_issues_with_configured_audience_and_token_owner_mention
         "advisor-branch" if role == "advisor" else "student:fern",
     }
     expected_message = (
-        "ADVISOR: Can we run another seed?"
+        "**Advisor**\n\n---\n\nCan we run another seed?"
         if role == "advisor"
-        else "**STUDENT: fern**\n\nCan we run another seed?"
+        else "**Student: fern**\n\n---\n\nCan we run another seed?"
     )
     assert expected_message in created["body"]
     assert created["body"].endswith("\n\n@senpai-bot")

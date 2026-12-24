@@ -133,14 +133,18 @@ class LocalEventStore:
                 raise
 
     def pending(self) -> list[LocalEvent]:
+        """Skip obsolete research snapshots queued by older runners."""
+
         with self._lock:
             rows = self._connection.execute(
                 """
                 SELECT event_json
                 FROM advisor_events
-                WHERE acknowledged = 0 AND dedupe_key NOT IN (
-                    SELECT event_key FROM event_conflicts WHERE resolution IS NULL
-                )
+                WHERE acknowledged = 0
+                  AND dedupe_key NOT GLOB 'context_compacted:*'
+                  AND dedupe_key NOT IN (
+                      SELECT event_key FROM event_conflicts WHERE resolution IS NULL
+                  )
                 ORDER BY rowid
                 """
             ).fetchall()
@@ -151,6 +155,7 @@ class LocalEventStore:
             pending = self._connection.execute(
                 """SELECT COUNT(*) FROM advisor_events
                    WHERE acknowledged = 0
+                     AND dedupe_key NOT GLOB 'context_compacted:*'
                      AND (? IS NULL OR json_extract(event_json, '$.payload.parent_conversation_id') = ?)
                      AND dedupe_key NOT IN (
                          SELECT event_key FROM event_conflicts WHERE resolution IS NULL

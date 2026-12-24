@@ -97,6 +97,7 @@ def delegation_config(tmp_path: Path, **updates) -> DelegationConfig:
         "frontier_api_key_env": "OPENAI_API_KEY",
         "frontier_api_key": "openai-secret",
         "compaction_trigger_tokens": 200_000,
+        "compaction_trigger_events": 400,
         "github_repo": "acme/widgets",
         "github_trusted_actor": None,
         "role_file": tmp_path / "ADVISOR.md",
@@ -118,6 +119,7 @@ def test_child_prompt_contains_complete_snapshot_and_task():
     prompt = render_child_prompt(request, "Review the result and report next steps.")
 
     assert "Review the result and report next steps." in prompt
+    assert "Put the complete report there" in prompt
     assert "Inspect PR #17." in prompt
     assert "Progressively disclosed skill body." in prompt
     assert "I will compare the evidence." in prompt
@@ -243,6 +245,7 @@ def test_child_command_selects_agent_model_effort_and_credential(tmp_path: Path)
         config.frontier_reasoning_effort
     )
     assert fast.environment["SENPAI_COMPACTION_TRIGGER_TOKENS"] == "200000"
+    assert fast.environment["SENPAI_COMPACTION_TRIGGER_EVENTS"] == "400"
 
 
 def test_descendants_and_restarts_use_the_complete_parent_snapshot(tmp_path: Path):

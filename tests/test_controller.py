@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 from base64 import b64encode
 from collections import Counter
@@ -23,10 +24,13 @@ from senpai_agent.controller import (
     _inference_state_lease,
     _provider_retry_delay,
 )
+from senpai_agent.git_transport import GitWorkflowPreconditionError
 from senpai_agent.inbox import (
+    DeliveryState,
     InboxTurnQuarantined,
     PersistentInbox,
     deliver_turn_messages,
+    strip_delivery_stamp,
 )
 from senpai_agent.mailbox import (
     ControllerEvent,
@@ -383,6 +387,75 @@ def test_post_turn_snapshot_retracts_availability_queued_during_active_turn(
     assert source.calls == 2
 
 
+def availability_event(student="student-1"):
+    return ControllerEvent(
+        kind="student_available_for_assignment",
+        dedupe_key=f"student_available_for_assignment:{student}",
+        payload={"student": student},
+    )
+
+
+def test_unchanged_student_availability_is_delivered_once(monkeypatch):
+    """1,052 availability notices woke an advisor whose students stayed idle."""
+
+    clock = [0.0]
+    monkeypatch.setattr(controller_module.time, "monotonic", lambda: clock[0])
+    idle = (availability_event("fern"), availability_event("nezuko"))
+
+    class IdleRosterMailbox(Mailbox):
+        def poll(self):
+            self.calls += 1
+            return idle
+
+    turns = Turns()
+    controller_module.Controller(
+        role="advisor",
+        mailbox=IdleRosterMailbox([]),
+        turns=turns,
+        conversation_id=CONVERSATION_ID,
+        full_prompt="programme",
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        poll_interval_seconds=300,
+        jitter_seconds=0,
+        event_reminder_seconds=300,
+    ).run(max_cycles=12)
+
+    assert [call[2] for call in turns.calls] == [
+        frozenset(event.dedupe_key for event in idle),
+    ]
+
+
+def test_student_availability_is_delivered_again_after_an_assignment(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(controller_module.time, "monotonic", lambda: clock[0])
+    available = availability_event("fern")
+    mailbox = Mailbox([
+        (available,),  # idle: delivered once
+        (available,),  # still idle: no new turn
+        (),  # assigned: availability clears
+        (available,),  # idle again: delivered again
+        (available,),
+    ])
+
+    turns = Turns()
+    controller_module.Controller(
+        role="advisor",
+        mailbox=mailbox,
+        turns=turns,
+        conversation_id=CONVERSATION_ID,
+        full_prompt="programme",
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        poll_interval_seconds=300,
+        jitter_seconds=0,
+        event_reminder_seconds=300,
+    ).run(max_cycles=5)
+
+    assert [call[2] for call in turns.calls] == [
+        frozenset({available.dedupe_key}),
+        frozenset({available.dedupe_key}),
+    ]
+
+
 def test_post_turn_poll_at_reminder_boundary_only_delivers_new_state(
     monkeypatch,
 ):
@@ -508,7 +581,7 @@ def test_108_events_survive_four_failed_inferences_without_visible_replay(
         max_consecutive_turn_failures=5,
     ).run(max_cycles=5)
 
-    visible = Counter(turns.conversation.sent)
+    visible = Counter(strip_delivery_stamp(sent) for sent in turns.conversation.sent)
     assert turns.calls == 11
     assert all(visible[event.to_prompt()] == 1 for event in events)
 
@@ -1185,6 +1258,44 @@ def test_transient_provider_failure_defers_and_retries_the_same_turn(
     assert "SENPAI_PROVIDER_COOLDOWN" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("retry_after", [0, 300])
+def test_request_deadlines_defer_without_refunding_the_recovery_budget(
+    tmp_path, monkeypatch, capsys, retry_after,
+):
+    from senpai_agent.inference_heartbeat import ModelRequestDeadlineExceeded
+
+    clock = [1_700_000_000.0]
+    monkeypatch.setattr(controller_module.random, "uniform", lambda _low, _high: 0)
+    monkeypatch.setattr(controller_module.time, "time", lambda: clock[0])
+    inbox = PersistentInbox(tmp_path / "inbox.sqlite3")
+    mailbox = Mailbox([(review_event(),)])
+    retry_at = clock[0] + retry_after if retry_after else 0
+    errors = []
+    for _ in range(3):
+        error = ModelRequestDeadlineExceeded("expired")
+        error.retry_at = retry_at
+        errors.append(error)
+    turns = ProviderTurns(errors)
+    # Time spent cancelling/closing must count against the provider's wait.
+    clock[0] += 20
+    runtime = controller(
+        mailbox, turns, inbox=inbox, max_consecutive_turn_failures=1,
+    )
+    for base_delay in (30, 60, 120):
+        runtime.run(max_cycles=1)
+        cooldown = inbox.provider_cooldown()
+        assert cooldown is not None
+        assert cooldown.retry_at == max(retry_at, clock[0] + base_delay)
+        clock[0] = cooldown.retry_at
+
+    assert len(set(turns.turn_ids)) == 1
+    turn_id = turns.turn_ids[0]
+    assert inbox.turn(turn_id).state is DeliveryState.DELIVERED
+    assert inbox.terminal_recovery_due(turn_id, max_attempts=3)
+    assert mailbox.acknowledged == []
+    assert capsys.readouterr().err.count("SENPAI_PROVIDER_COOLDOWN") == 3
+
+
 def test_permanent_provider_failure_exits_without_a_controller_retry():
     error = ConversationRunError(
         CONVERSATION_ID,
@@ -1282,6 +1393,40 @@ def student_assignment_event():
             "revision_id": "revision-2",
         },
     )
+
+
+def test_a_transient_reconcile_failure_is_retried_on_the_next_poll(capsys):
+    event = student_assignment_event()
+    attempts = []
+
+    def reconcile(events):
+        attempts.append(tuple(item.dedupe_key for item in events))
+        if len(attempts) == 1:
+            raise GitWorkflowPreconditionError(
+                "git fetch --no-tags failed: Failure when receiving data from the peer"
+            )
+
+    turns = Turns()
+    controller(
+        Mailbox([(event,), (event,)]),
+        turns,
+        role="student",
+        reconcile=reconcile,
+    ).run(max_cycles=2)
+
+    # The first poll's batch was not delivered; the second poll's was, after
+    # the workspace reconciled. The post-turn poll reconciles an empty batch.
+    assert attempts == [(event.dedupe_key,), (event.dedupe_key,), ()]
+    assert len(turns.calls) == 1
+    assert turns.calls[0][2] == frozenset({event.dedupe_key})
+    error_lines = [
+        line for line in capsys.readouterr().err.splitlines()
+        if line.startswith("SENPAI_RECONCILE_ERROR")
+    ]
+    assert len(error_lines) == 1
+    assert "GitWorkflowPreconditionError" in error_lines[0]
+    assert "receiving data from the peer" in error_lines[0]
+    assert event.dedupe_key in error_lines[0]
 
 
 def test_identical_workspace_divergence_does_not_rewake_on_reminders(
@@ -1822,14 +1967,14 @@ def test_activity_lease_write_failure_does_not_escape_the_event_path(
 
 
 def test_inference_state_lease_write_failure_does_not_mask_the_model_result(capsys):
-    def update_llm_request(_started_at, _heartbeat_at):
+    def update_llm_request(_started_at, _heartbeat_at, _deadline):
         raise OSError("lease volume unavailable")
 
     publish = _inference_state_lease(
         SimpleNamespace(update_llm_request=update_llm_request)
     )
 
-    publish(1_755_000_000.0, 1_755_000_001.0)
+    publish(1_755_000_000.0, 1_755_000_001.0, 123.0)
 
     assert "SENPAI_LEASE_UPDATE_ERROR OSError: lease volume unavailable" in (
         capsys.readouterr().err
@@ -1866,3 +2011,48 @@ def test_failed_acknowledgement_does_not_advance_supervisor_progress(tmp_path: P
         ).run(max_cycles=1)
 
     assert WorkerLease.read(lease_path).completed_turns == 0
+
+
+def test_idle_sleep_ends_as_soon_as_training_wakes_the_controller():
+    wake = threading.Event()
+    mailbox = Mailbox([(), ()])
+    sleeps = []
+    threading.Timer(0.05, wake.set).start()
+
+    started = time.monotonic()
+    Controller(
+        role="student",
+        mailbox=mailbox,
+        turns=Turns(),
+        conversation_id=CONVERSATION_ID,
+        full_prompt="programme",
+        sleep=sleeps.append,
+        poll_interval_seconds=600,
+        jitter_seconds=0,
+        wake=wake,
+    ).run(max_cycles=2)
+
+    assert time.monotonic() - started < 5
+    assert sleeps == []
+    assert mailbox.calls == 2
+    # The second cycle cleared the wake before polling, so a signal that
+    # arrives after that poll is caught by the next wait.
+    assert wake.is_set() is False
+
+
+def test_idle_sleep_without_a_wake_event_uses_the_configured_sleep():
+    sleeps = []
+    mailbox = Mailbox([(), ()])
+
+    Controller(
+        role="student",
+        mailbox=mailbox,
+        turns=Turns(),
+        conversation_id=CONVERSATION_ID,
+        full_prompt="programme",
+        sleep=sleeps.append,
+        poll_interval_seconds=600,
+        jitter_seconds=0,
+    ).run(max_cycles=2)
+
+    assert sleeps == [600]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -11,6 +12,7 @@ import uuid
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
@@ -25,6 +27,7 @@ from senpai_agent.event_conflicts import (
     resolve_conflict,
     unresolved_conflicts,
 )
+from senpai_agent.PROMPTS import DELIVERY_TIME_PROMPT, render_prompt
 
 
 MAX_EVENTS_PER_TURN = 16
@@ -42,6 +45,7 @@ EXACT_ONCE_EVENT_KINDS = frozenset(
     }
 )
 STEERING_PRIORITIES = {
+    "assignment_superseded": QUEUE_PRIORITY,
     "human_issue": STEER_PRIORITY,
     "human_pr_comment": STEER_PRIORITY,
     "student_pr_feedback": QUEUE_PRIORITY,
@@ -290,6 +294,18 @@ class PersistentInbox:
                 ADD COLUMN priority INTEGER NOT NULL DEFAULT 0
                 """
             )
+        # Retire snapshots queued by older advisors, including notices attached
+        # to a turn whose other messages have already reached the model.
+        retired = self._connection.execute(
+            """
+            DELETE FROM inbox_messages
+            WHERE state = 'pending' AND event_key GLOB 'context_compacted:*'
+            RETURNING turn_id
+            """
+        ).fetchall()
+        for row in retired:
+            if row["turn_id"] is not None:
+                self._refresh_turn_state(self._connection, row["turn_id"])
         if legacy_path is not None and legacy_path.is_file():
             self._import_legacy_deliveries(legacy_path)
         self._connection.commit()
@@ -962,20 +978,23 @@ class PersistentInbox:
         self,
         turn_id: str,
         retry_at: float,
+        *,
+        refund_inference_attempt: bool = True,
     ) -> ProviderCooldown:
         with self._transaction() as database:
             turn = self._latest_turn(database, turn_id)
             if turn.state is not DeliveryState.DELIVERED:
                 raise ValueError("only a delivered turn can wait for its provider")
-            database.execute(
-                """
-                UPDATE inbox_turns
-                SET stalled_attempts = MAX(stalled_attempts - 1, 0),
-                    inference_attempts = MAX(inference_attempts - 1, 0)
-                WHERE turn_id = ?
-                """,
-                (turn.turn_id,),
-            )
+            if refund_inference_attempt:
+                database.execute(
+                    """
+                    UPDATE inbox_turns
+                    SET stalled_attempts = MAX(stalled_attempts - 1, 0),
+                        inference_attempts = MAX(inference_attempts - 1, 0)
+                    WHERE turn_id = ?
+                    """,
+                    (turn.turn_id,),
+                )
             row = database.execute(
                 """
                 INSERT INTO provider_cooldown (id, failure_count, retry_at)
@@ -1212,6 +1231,10 @@ class PersistentInbox:
                 ),
             )
             for position, message in enumerate(original.events, start=1):
+                if message.event_key and message.event_key.startswith(
+                    "context_compacted:"
+                ):
+                    continue
                 delivery_id = str(uuid.uuid4())
                 database.execute(
                     """
@@ -1701,12 +1724,41 @@ class _Transaction:
             self.lock.release()
 
 
+_DELIVERY_STAMP = re.compile(
+    r"\n\nDelivered at \(UTC\): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z"
+)
+
+
+def stamp_delivery(body: str, now: datetime | None = None) -> str:
+    """Append the delivery time to an event so the model need not ask the clock.
+
+    The stored body and its digest stay unstamped: the stamp is added when
+    the message is appended to the conversation and ignored when a branch is
+    compared with the inbox record.
+    """
+
+    moment = (now or datetime.now(UTC)).astimezone(UTC)
+    stamp = render_prompt(
+        DELIVERY_TIME_PROMPT,
+        CURRENT_TIME=moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    return f"{body}\n\n{stamp}"
+
+
+def strip_delivery_stamp(body: str) -> str:
+    return _DELIVERY_STAMP.sub("", body, count=1)
+
+
 def deliver_turn_messages(
     conversation: object,
     inbox: PersistentInbox,
     turn_id: str,
 ) -> InboxTurn:
-    """Append one turn's messages exactly once on the active branch."""
+    """Append one turn's messages exactly once on the active branch.
+
+    Event messages are appended with the delivery time; the turn prompt
+    already carries the time the controller built it.
+    """
 
     turn = inbox.turn(turn_id)
     if turn.state is DeliveryState.PROCESSED:
@@ -1745,13 +1797,18 @@ def deliver_turn_messages(
                     f"duplicate sender {message.sender!r} on active branch"
                 )
             if existing:
-                body = _event_body(existing[0])
+                body = strip_delivery_stamp(_event_body(existing[0]))
                 if body != message.body:
                     raise RuntimeError(
                         f"delivery {message.delivery_id} payload mismatch on active branch"
                     )
             else:
-                conversation.send_message(message.body, sender=message.sender)
+                conversation.send_message(
+                    stamp_delivery(message.body)
+                    if message.event_key is not None
+                    else message.body,
+                    sender=message.sender,
+                )
             inbox.record_delivered(message.delivery_id, message.body)
     return inbox.turn(turn_id)
 

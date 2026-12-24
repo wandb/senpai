@@ -81,6 +81,10 @@ class CreateAssignmentAction(Action):
     )
 
 
+class SyncAdvisorBranchAction(Action):
+    """Refresh the local view of the advisor branch from the remote."""
+
+
 class PublishAdvisorBranchAction(Action):
     """Lease-publish the configured advisor branch at one exact local commit."""
 
@@ -109,7 +113,8 @@ class PushExperimentCommitAction(Action):
         min_length=1,
         description=(
             "Exact Git commit identifier (SHA) to push. It must equal the current "
-            "local commit (HEAD), and there must be no uncommitted changes."
+            "local commit (HEAD); tracked files must be committed, untracked files "
+            "may remain."
         ),
     )
 
@@ -197,7 +202,7 @@ class PostPeerCommentAction(Action):
         max_length=50_000,
         description=(
             "Question, source reference, finding, or reply for the peer. "
-            "The runtime adds your student name and a link to your current PR."
+            "The runtime adds your student header and separator."
         ),
     )
 
@@ -295,7 +300,7 @@ class CreateHumanIssueAction(Action):
         min_length=1,
         max_length=50_000,
         description=(
-            "Complete message for humans. The runtime adds the role prefix, "
+            "Complete message for humans. The runtime adds the role header and separator, "
             "audience labels, and a mention of the GitHub credential owner "
             "when available."
         ),
@@ -319,7 +324,9 @@ class RespondToHumanIssueAction(Action):
     response: str = Field(
         min_length=1,
         max_length=50_000,
-        description="Response text; the runtime adds the authenticated role prefix.",
+        description=(
+            "Response text; the runtime adds the authenticated role header and separator."
+        ),
     )
 
 
@@ -343,12 +350,18 @@ class SubmitExperimentResultAction(Action):
 
 
 class GitHubMutationObservation(Observation):
-    """Verified durable state reached by one GitHub workflow mutation."""
+    """Verified durable state reached by one GitHub workflow mutation.
+
+    ``stale_head_sha`` is set when the caller's expected PR head had already
+    been superseded and the mutation was applied to the live head instead,
+    which ``version`` then names.
+    """
 
     changed: bool
     resource_url: str
     state: str
     version: str | None = None
+    stale_head_sha: str | None = None
 
     @classmethod
     def from_result(cls, result: MutationResult) -> Self:

@@ -5,14 +5,16 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from senpai_agent.git_transport import run_git
+from senpai_agent.git_transport import GIT_EXECUTABLE, GitWorkflowPreconditionError
 from senpai_agent.secrets import SHELL_STARTUP_ENV_NAMES
 from senpai_agent.training import training_result_paths
+from senpai_agent.worktree_snapshot import require_tracked_changes_committed
 
 
 QUEUED_FEEDBACK_MARKER = "queued-feedback-pending"
@@ -124,6 +126,71 @@ _GH_READ_ONLY = {
 }
 _TRAIN_LAUNCHERS = {"accelerate", "deepspeed", "torchrun"}
 _TRAIN_SCRIPT = re.compile(r"^train[^/]*[.]py$")
+# Programs whose detached launch hides GPU work from run_training's supervision:
+# no timeout, no log or W&B record, no worktree check, no wake on exit.
+_GPU_PROGRAMS = {"compute-sanitizer", "kernel-bench", "ncu", "nsys", "nvcc"} | _TRAIN_LAUNCHERS
+_DETACHED_LAUNCHERS = {"nohup", "setsid"}
+_DETACHED_GPU_REASON = (
+    "Do not launch GPU jobs detached from the terminal (nohup, setsid, or a "
+    "trailing &); use run_training. It supervises the process, records its log "
+    "and W&B run ids, keeps the worktree check, and resumes this "
+    "conversation as soon as the run ends or its log stalls, so there is "
+    "nothing to poll for."
+)
+_GIT_FETCH_REASON = (
+    "This shell has no GitHub credential. Call fetch_branch(branch=...) to fetch "
+    "a branch read-only into refs/remotes/origin/<branch>, then inspect it with "
+    "git log, diff or show; sync_advisor_branch refreshes the advisor's own branch."
+)
+_GIT_ORIGIN_REASON = (
+    "This shell has no GitHub credential for origin, the assignment repository. "
+    "Call fetch_branch(branch=...) to fetch one of its branches read-only into "
+    "refs/remotes/origin/<branch>, then inspect it with git log, diff or show; "
+    "other repositories can still be cloned or listed by URL."
+)
+# `git clone` and `git ls-remote` options that take a separate value before
+# the repository.
+_GIT_CLONE_VALUE_OPTIONS = {
+    "--branch", "--bundle-uri", "--config", "--depth", "--filter", "--jobs",
+    "--origin", "--ref-format", "--reference", "--reference-if-able",
+    "--separate-git-dir", "--server-option", "--shallow-exclude",
+    "--shallow-since", "--template", "--upload-pack", "-b", "-c", "-j", "-o",
+    "-u",
+}
+_GIT_LS_REMOTE_VALUE_OPTIONS = {"--server-option", "--sort", "--upload-pack", "-o"}
+_POLLING_REASON = (
+    "Do not sleep or poll in the terminal. Finish the turn: Senpai resumes this "
+    "conversation as soon as a supervised run ends or, for a run in this pod, its "
+    "log stalls. To wait inside this turn, call get_training_status with the "
+    "run's training_id and wait_seconds (up to 600)."
+)
+_LOG_STREAM_REASON = (
+    "Do not stream logs. Read a bounded slice with `tail -n 50 <log_path>`, and "
+    "wait for the run with get_training_status(training_id, wait_seconds) or by "
+    "finishing the turn; Senpai resumes this conversation when the run ends."
+)
+# Only a main student holds the training tools; the advisor and every child
+# subagent wait on agents.
+_POLLING_REASON_WITHOUT_TRAINING = (
+    "Do not sleep or poll in the terminal. Finish the turn: Senpai resumes this "
+    "conversation when the event you are waiting for arrives. To wait for child "
+    "agents inside this turn, call await_agents."
+)
+_LOG_STREAM_REASON_WITHOUT_TRAINING = (
+    "Do not stream logs. Read a bounded slice with `tail -n 50 <log_path>` and "
+    "finish the turn; Senpai resumes this conversation when there is news."
+)
+# `uv run` options that take a separate value before the program.
+_UV_RUN_VALUE_OPTIONS = {
+    "--allow-insecure-host", "--cache-dir", "--color", "--config-file",
+    "--default-index", "--directory", "--env-file", "--exclude-newer", "--extra",
+    "--extra-index-url", "--find-links", "--fork-strategy", "--group", "--index",
+    "--index-strategy", "--index-url", "--keyring-provider", "--link-mode",
+    "--no-group", "--only-group", "--package", "--prerelease", "--project",
+    "--python", "--python-preference", "--refresh-package", "--reinstall-package",
+    "--resolution", "--upgrade-package", "--with", "--with-editable",
+    "--with-requirements", "-p",
+}
 _HELP_FLAGS = {"-h", "--help"}
 _REDIRECTION_OPERATORS = {
     "<",
@@ -155,7 +222,6 @@ _GIT_TERMINAL_COMMANDS = {
     "describe",
     "diff",
     "diff-tree",
-    "fetch",
     "for-each-ref",
     "gc",
     "grep",
@@ -457,7 +523,29 @@ def _heredoc_runs_shell(owner: object, source: bytes, workspace: Path) -> bool:
     return False
 
 
-def _bash_commands(command: str, workspace: Path) -> list[str] | None:
+def _backgrounded_nodes(nodes: list[object]) -> set[int]:
+    """Return the ids of statements the shell would run in the background."""
+
+    backgrounded: set[int] = set()
+    for node in nodes:
+        children = node.children
+        for index, child in enumerate(children[:-1]):
+            if children[index + 1].type == "&":
+                backgrounded.add(child.id)
+    return backgrounded
+
+
+def _is_backgrounded(node: object, backgrounded: set[int]) -> bool:
+    while node is not None:
+        if node.id in backgrounded:
+            return True
+        node = node.parent
+    return False
+
+
+def _bash_commands(command: str, workspace: Path) -> list[tuple[str, bool]] | None:
+    """Return each policy-relevant statement and whether it runs detached."""
+
     import tree_sitter_bash
     from tree_sitter import Language, Parser
 
@@ -472,8 +560,12 @@ def _bash_commands(command: str, workspace: Path) -> list[str] | None:
         for node in nodes
     ):
         return None
+    backgrounded = _backgrounded_nodes(nodes)
     commands = [
-        source[node.start_byte : node.end_byte].decode()
+        (
+            source[node.start_byte : node.end_byte].decode(),
+            _is_backgrounded(node, backgrounded),
+        )
         for node in nodes
         if node.type in _POLICY_NODE_TYPES
     ]
@@ -1017,6 +1109,83 @@ def _argv_runner_command(program: str, arguments: list[str]) -> list[str] | None
     return command
 
 
+def _launched_command(tokens: list[str]) -> list[str] | None:
+    """Return the command a segment finally runs, seen through known wrappers."""
+
+    while tokens:
+        index = _program_index(tokens)
+        if index is None:
+            return None
+        tokens = tokens[index:]
+        program_token = tokens[0]
+        program = Path(program_token).name
+        arguments = tokens[1:]
+        if program in _SHELL_BODY_PREFIXES or program_token in _FIND_EXEC_ACTIONS:
+            tokens = arguments
+        elif program == "env":
+            tokens = _env_command(arguments)
+        elif program == "exec":
+            tokens = _wrapper_command(arguments, value_options={"-a"})
+        elif program == "time":
+            tokens = _time_command(arguments) or []
+        elif program == "timeout":
+            try:
+                _options, remaining = getopt.getopt(arguments, *_TIMEOUT_OPTIONS)
+            except getopt.GetoptError:
+                return None
+            tokens = remaining[1:]
+        elif program in _COMMAND_RUNNERS:
+            try:
+                tokens = _argv_runner_command(program, arguments) or []
+            except getopt.GetoptError:
+                return None
+        elif program == "uv" and arguments[:1] == ["run"]:
+            tokens = _uv_run_program(arguments[1:])
+        else:
+            return tokens
+    return None
+
+
+def _uv_run_program(arguments: list[str]) -> list[str]:
+    """Skip `uv run` options; `-m` and `--module` mean the target interpreter."""
+
+    position = 0
+    while position < len(arguments):
+        argument = arguments[position]
+        if argument == "--":
+            return arguments[position + 1 :]
+        if argument in {"-m", "--module"}:
+            return ["python", *arguments[position:]]
+        if argument in _UV_RUN_VALUE_OPTIONS:
+            position += 2
+            continue
+        if argument.startswith("-"):
+            position += 1
+            continue
+        return arguments[position:]
+    return []
+
+
+def _detached_launch_policy(tokens: list[str], workspace: Path) -> PolicyDecision:
+    """Deny a GPU program that would run outside run_training's supervision."""
+
+    command = _launched_command(tokens)
+    if command is None:
+        return PolicyDecision(True)
+    program = Path(command[0]).name
+    if program.startswith("python") or program in _GPU_PROGRAMS:
+        return PolicyDecision(False, _DETACHED_GPU_REASON)
+    if _shell_program(command[0], workspace) is not None:
+        # A detached shell detaches every command in its -c string.
+        script = _shell_command(_without_redirections(command[1:]))
+        if script is not None:
+            for segment in _command_segments(script, workspace):
+                decision = _detached_launch_policy(segment, workspace)
+                if not decision.allowed:
+                    return decision
+    return PolicyDecision(True)
+
+
 def _runner_policy(
     program: str, arguments: list[str], workspace: Path
 ) -> PolicyDecision:
@@ -1026,11 +1195,15 @@ def _runner_policy(
     except getopt.GetoptError as error:
         return PolicyDecision(False, f"Senpai could not parse `{program}` safely: {error}.")
     if command is not None:
+        if program in _DETACHED_LAUNCHERS:
+            decision = _detached_launch_policy(command, workspace)
+            if not decision.allowed:
+                return decision
         return _segment_policy(command, workspace)
 
     command = _shell_command(arguments)
     if command is not None:
-        decision = terminal_policy(command, "", workspace)
+        decision = _terminal_decision(command, workspace)
         if not decision.allowed:
             return decision
     for position, argument in enumerate(arguments):
@@ -1053,7 +1226,7 @@ def _find_policy(arguments: list[str], workspace: Path) -> PolicyDecision:
     return PolicyDecision(True)
 
 
-def _git_policy(arguments: list[str]) -> PolicyDecision:
+def _git_policy(arguments: list[str], workspace: Path) -> PolicyDecision:
     command_line = _wrapper_command(
         arguments,
         value_options={
@@ -1085,7 +1258,23 @@ def _git_policy(arguments: list[str]) -> PolicyDecision:
         )
         if operation in {None, "get-url", "show"}:
             return PolicyDecision(True)
-    elif command in _GIT_TERMINAL_COMMANDS:
+    elif command in {"fetch", "pull"}:
+        return PolicyDecision(False, _GIT_FETCH_REASON)
+    elif command == "ls-remote":
+        # With no repository, ls-remote reads origin.
+        positional = _wrapper_command(options, value_options=_GIT_LS_REMOTE_VALUE_OPTIONS)
+        if not positional or _is_origin(positional[0], workspace):
+            return PolicyDecision(False, _GIT_ORIGIN_REASON)
+    elif command == "clone":
+        positional = _wrapper_command(options, value_options=_GIT_CLONE_VALUE_OPTIONS)
+        if positional and _is_origin(positional[0], workspace):
+            return PolicyDecision(False, _GIT_ORIGIN_REASON)
+    elif command == "submodule":
+        # `update --remote` fetches every submodule's origin.
+        subcommand = _wrapper_command(options)
+        if subcommand[:1] == ["update"] and "--remote" in subcommand:
+            return PolicyDecision(False, _GIT_ORIGIN_REASON)
+    if command in _GIT_TERMINAL_COMMANDS:
         return PolicyDecision(True)
     return PolicyDecision(
         False,
@@ -1093,6 +1282,34 @@ def _git_policy(arguments: list[str]) -> PolicyDecision:
         "read-only Git commands, and use the typed Senpai tool for branch "
         "publication.",
     )
+
+
+def _is_origin(repository: str, workspace: Path) -> bool:
+    """Tell whether a clone or ls-remote target is the checkout's origin."""
+    if repository == "origin":
+        return True
+    origin = subprocess.run(
+        [GIT_EXECUTABLE, "-C", str(workspace), "config", "--get", "remote.origin.url"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return bool(origin) and _remote_key(repository) == _remote_key(origin)
+
+
+def _remote_key(url: str) -> str:
+    """Identify a remote by host and path: scheme, user, case and .git do not count."""
+    key = url.strip().casefold()
+    if "://" in key:
+        key = key.split("://", 1)[1]
+    else:
+        host, separator, path = key.partition(":")
+        if separator and "/" not in host:
+            # scp-like [user@]host:path
+            key = f"{host}/{path}"
+    host, slash, path = key.partition("/")
+    key = f"{host.rsplit('@', 1)[-1]}{slash}{path}".rstrip("/")
+    return key.removesuffix(".git").rstrip("/")
 
 
 def _shell_program(program: str, workspace: Path) -> str | None:
@@ -1166,7 +1383,7 @@ def _segment_policy(tokens: list[str], workspace: Path) -> PolicyDecision:
             )
         command = _shell_command(arguments)
         if command is not None:
-            return terminal_policy(command, "", workspace)
+            return _terminal_decision(command, workspace)
     if program == "time":
         command = _time_command(arguments)
         if command is None:
@@ -1229,7 +1446,7 @@ def _segment_policy(tokens: list[str], workspace: Path) -> PolicyDecision:
         return PolicyDecision(False, "Do not evaluate dynamic variable names.")
 
     if program == "git":
-        return _git_policy(arguments)
+        return _git_policy(arguments, workspace)
     if program == "gh":
         return _gh_policy(tokens, index)
     if program == "curl":
@@ -1259,18 +1476,15 @@ def _segment_policy(tokens: list[str], workspace: Path) -> PolicyDecision:
         if not decision.allowed:
             return decision
     if program in {"sleep", "watch"}:
-        return PolicyDecision(
-            False,
-            "Do not run foreground polling commands; use Senpai events or status tools.",
-        )
+        return PolicyDecision(False, _POLLING_REASON)
     if program == "tail" and any(
-        argument == "--follow" or argument.startswith("-") and "f" in argument[1:]
+        argument.startswith("--follow")
+        or argument.startswith("-")
+        and not argument.startswith("--")
+        and set("fF") & set(argument[1:])
         for argument in tokens[index + 1 :]
     ):
-        return PolicyDecision(
-            False,
-            "Do not stream logs; use get_training_status for bounded updates.",
-        )
+        return PolicyDecision(False, _LOG_STREAM_REASON)
     return PolicyDecision(True)
 
 
@@ -1278,19 +1492,36 @@ def terminal_policy(
     command: str,
     role: str,
     workspace: Path,
+    *,
+    child: bool = False,
 ) -> PolicyDecision:
-    del role
+    """Decide a terminal command; `child` marks a subagent, which has no training tools."""
+    decision = _terminal_decision(command, workspace)
+    if decision.allowed or (role == "student" and not child):
+        return decision
+    if decision.reason == _POLLING_REASON:
+        return PolicyDecision(False, _POLLING_REASON_WITHOUT_TRAINING)
+    if decision.reason == _LOG_STREAM_REASON:
+        return PolicyDecision(False, _LOG_STREAM_REASON_WITHOUT_TRAINING)
+    return decision
+
+
+def _terminal_decision(command: str, workspace: Path) -> PolicyDecision:
     nested_commands = _bash_commands(command, workspace)
     if nested_commands is None:
         return PolicyDecision(
             False,
             "Senpai could not parse this shell command safely.",
         )
-    for nested_command in nested_commands:
+    for nested_command, background in nested_commands:
         for segment in _command_segments(nested_command, workspace):
             decision = _segment_policy(segment, workspace)
             if not decision.allowed:
                 return decision
+            if background:
+                decision = _detached_launch_policy(segment, workspace)
+                if not decision.allowed:
+                    return decision
     for segment in _command_segments(command, workspace):
         decision = _segment_policy(segment, workspace)
         if not decision.allowed:
@@ -1326,12 +1557,12 @@ def _stop_policy(
                 f"{', '.join(sorted(unmonitored))}",
             )
     if require_clean_workspace:
-        if run_git(working_dir, "status", "--porcelain", "--untracked-files=all"):
-            return PolicyDecision(
-                False,
-                "Commit the exact implementation before training or discard "
-                "incidental assignment changes before finishing.",
-            )
+        # The same rule as run_training and push_experiment_commit: untracked
+        # files may stay, a modified tracked file may not.
+        try:
+            require_tracked_changes_committed(working_dir)
+        except GitWorkflowPreconditionError as error:
+            return PolicyDecision(False, f"{error} Commit before finishing.")
     return PolicyDecision(True)
 
 
@@ -1355,7 +1586,13 @@ def hook_main(
         role = env.get("SENPAI_ROLE", "")
         if command == "pre-tool-use":
             tool_input = event.get("tool_input") or {}
-            return _emit(terminal_policy(str(tool_input["command"]), role, working_dir))
+            # Every child subagent process carries its delegation task id.
+            child = bool(env.get("SENPAI_DELEGATION_TASK_ID"))
+            return _emit(
+                terminal_policy(
+                    str(tool_input["command"]), role, working_dir, child=child
+                )
+            )
         if command == "stop":
             state_dir_value = env.get("SENPAI_OPENHANDS_STATE_DIR")
             state_dir = Path(state_dir_value).resolve() if state_dir_value else None

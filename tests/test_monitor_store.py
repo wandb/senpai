@@ -128,13 +128,13 @@ def test_policy_revisions_preserve_evidence_and_fence_old_polls(tmp_path: Path):
         assert store.pending_signals()[1].state is TrainingState.FINISHED
 
 
+@pytest.mark.parametrize("kind", ["metric_stale", "log_stalled"])
 def test_terminal_completion_supersedes_only_stale_not_unhandled_evidence(
     tmp_path: Path,
+    kind: str,
 ):
     original = spec()
-    stale = SIGNAL.model_copy(
-        update={"kind": "metric_stale", "dedupe_key": "train-1:stale:1"}
-    )
+    stale = SIGNAL.model_copy(update={"kind": kind, "dedupe_key": "train-1:stale:1"})
     failure = SIGNAL.model_copy(
         update={
             "kind": "monitor_error",
@@ -242,6 +242,7 @@ def test_legacy_schema_promotes_previous_sample_to_change_baseline(
             SimpleNamespace(
                 state=TrainingState.RUNNING,
                 exit_code=None,
+                log_stalled_since=None,
             ),
             current,
             previous=store.previous_sample("train-1"),
@@ -253,14 +254,14 @@ def test_legacy_schema_promotes_previous_sample_to_change_baseline(
         assert [item.kind for item in evaluation.signals] == ["metric_gate"]
 
 
+@pytest.mark.parametrize("kind", ["metric_stale", "log_stalled"])
 def test_upgrade_retires_existing_terminal_staleness_without_claiming_delivery(
     tmp_path: Path,
+    kind: str,
 ):
     database = tmp_path / "monitors.sqlite3"
     monitor = spec()
-    stale = SIGNAL.model_copy(
-        update={"dedupe_key": "train-1:stale:old", "kind": "metric_stale"}
-    )
+    stale = SIGNAL.model_copy(update={"dedupe_key": "train-1:stale:old", "kind": kind})
     with MonitorStore(database) as store:
         store.register(monitor)
         store.record_poll(monitor, MonitorEvaluation(signals=(stale, SIGNAL)), None)
@@ -274,3 +275,39 @@ def test_upgrade_retires_existing_terminal_staleness_without_claiming_delivery(
                 "SELECT handled, superseded_reason FROM monitor_signals WHERE dedupe_key=?",
                 (stale.dedupe_key,),
             ).fetchone() == (0, "monitor was already terminal at upgrade")
+
+
+def test_handover_and_terminal_delivery_respect_the_current_owner(tmp_path: Path):
+    monitor = spec()
+    new_owner = uuid4()
+    with MonitorStore(tmp_path / "monitors.sqlite3") as store:
+        store.register(monitor)
+        assert store.reassign("train-1", new_owner)
+        store.complete(
+            "train-1",
+            state=TrainingState.FINISHED,
+            delivered_to=monitor.conversation_id,
+        )
+        assert store.active()[0].conversation_id == new_owner
+        store.complete("train-1", state=TrainingState.FINISHED, delivered_to=new_owner)
+        assert not store.reassign("train-1", monitor.conversation_id)
+        assert not (store.marker_dir / "train-1.json").exists()
+        assert store.complete("train-1", state=TrainingState.FINISHED) is None
+        assert store.active() == []
+        assert store.pending_events() == ()
+
+
+def test_changing_only_cadence_keeps_inflight_monitor_errors(tmp_path: Path):
+    original = spec()
+    changed = original.model_copy(
+        update={"poll_interval_seconds": 30, "stale_after_seconds": 1800}
+    )
+    with MonitorStore(tmp_path / "monitors.sqlite3") as store:
+        store.register(original)
+        store.register(changed)
+        signal = store.record_poll_error(
+            original, ValueError("invalid sample"), state=TrainingState.RUNNING, now=NOW
+        )
+        assert signal is not None and signal.hard_failure
+        assert store.pending_signals() == [signal]
+        assert store.due(NOW + timedelta(seconds=30)) == [changed]

@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from senpai_agent.supervisor import SupervisorConfig
+
 ROOT = Path(__file__).parents[1]
 TEMPLATE_TOKEN = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 BINARY_ONLY_RUNTIME_PACKAGES = (
@@ -82,6 +84,45 @@ def test_student_dockerfile_declares_the_cuda_training_runtime():
     assert "@anthropic-ai/claude-code" not in lowered
 
 
+def test_student_on_base_dockerfile_keeps_the_base_training_stack():
+    dockerfile = (ROOT / "Dockerfile.student-on-base").read_text(encoding="utf-8")
+    lowered = dockerfile.lower()
+
+    assert "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}" in dockerfile
+    assert 'SENPAI_TARGET_BASE_PYTHON="${TARGET_PYTHON}"' in dockerfile
+    # The base image is digest-pinned, so the runtime interpreter is pinned too.
+    assert re.search(r"uv python install 3\.14\.\d+ ", dockerfile)
+    assert "\nENTRYPOINT []\n" in dockerfile
+    for package in ("torch", "torchvision", "torch-geometric", "timm", "einops"):
+        assert f"--prune {package} \\\n" in dockerfile
+    assert 'importlib.util.find_spec("torch") is None' in dockerfile
+    assert "coreweave/ml-containers" not in lowered
+    assert "senpai-gpu-smoke-test" not in lowered
+    assert "torch_cuda_arch_list" not in lowered
+    assert "nvidia_visible_devices" not in lowered
+
+
+def test_student_on_base_image_is_built_in_ci_but_never_published():
+    source = (ROOT / ".github" / "workflows" / "build.yaml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(source)
+    events = yaml.load(source, Loader=yaml.BaseLoader)["on"]
+    job = workflow["jobs"]["build-student-on-base"]
+    steps = {step["name"]: step for step in job["steps"]}
+
+    # Targets publish their own base-image students; Senpai takes no inputs for one.
+    assert events["workflow_dispatch"] in (None, "", {})
+    assert "if" not in job
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert not any("login" in step.get("uses", "") for step in job["steps"])
+    assert re.fullmatch(r"python:3\.12-slim-bookworm@sha256:[0-9a-f]{64}", job["env"]["CHECK_BASE_IMAGE"])
+    build = steps["Build without publishing"]["with"]
+    assert build["file"] == "Dockerfile.student-on-base"
+    assert build["push"] is False
+    assert "BASE_IMAGE=${{ env.CHECK_BASE_IMAGE }}" in build["build-args"]
+    assert "TARGET_PYTHON=${{ env.CHECK_TARGET_PYTHON }}" in build["build-args"]
+    assert steps["Checkout"]["with"]["ref"] == "${{ env.SOURCE_REVISION }}"
+
+
 def test_executor_image_is_a_minimal_non_root_credential_boundary():
     dockerfile = (ROOT / "Dockerfile.executor").read_text(encoding="utf-8")
     lowered = dockerfile.lower()
@@ -110,7 +151,7 @@ def test_lock_targets_linux_and_macos_without_the_unused_notebook_stack():
 
 
 def test_role_images_refuse_source_builds_for_flagged_registry_packages():
-    for role in ("advisor", "student"):
+    for role in ("advisor", "student", "student-on-base"):
         dockerfile = (ROOT / f"Dockerfile.{role}").read_text(encoding="utf-8")
 
         for package in BINARY_ONLY_RUNTIME_PACKAGES:
@@ -118,7 +159,7 @@ def test_role_images_refuse_source_builds_for_flagged_registry_packages():
 
 
 def test_both_role_images_run_as_the_same_explicit_non_root_user():
-    for role in ("advisor", "student"):
+    for role in ("advisor", "student", "student-on-base"):
         dockerfile = (ROOT / f"Dockerfile.{role}").read_text(encoding="utf-8")
 
         assert "USER 10001:10001" in dockerfile
@@ -135,23 +176,26 @@ def test_both_role_images_run_as_the_same_explicit_non_root_user():
 
 
 def test_both_images_do_not_spawn_credential_bearing_health_processes():
-    for role in ("advisor", "student"):
+    for role in ("advisor", "student", "student-on-base"):
         dockerfile = (ROOT / f"Dockerfile.{role}").read_text(encoding="utf-8")
 
         assert "HEALTHCHECK" not in dockerfile
         assert "senpai-container-health" not in dockerfile
 
 
-@pytest.mark.parametrize("role", ["advisor", "student"])
+@pytest.mark.parametrize("role", ["advisor", "student", "student-on-base"])
 def test_images_install_the_runner_and_protect_runtime_assets(role: str):
     dockerfile = (ROOT / f"Dockerfile.{role}").read_text(encoding="utf-8")
     root_setup = dockerfile.split("USER 10001:10001", 1)[0].replace("\\\n", " ")
 
     assert (
-        'uv pip install --python "$SENPAI_PYTHON" --no-deps --compile-bytecode /tmp/senpai'
+        'uv pip install --python "$SENPAI_PYTHON" --no-deps /tmp/senpai "pip==25.3"'
         in root_setup
     )
-    assert '"pip==25.3"' in root_setup
+    # Dependencies are compiled when they are installed; the runner layer
+    # compiles only what it adds, so a code change does not recompile the venv.
+    assert "--compile-bytecode" in root_setup.split("-r requirements.txt", 1)[0]
+    assert 'compileall -q "$site_packages/pip" "$site_packages/senpai_agent"' in root_setup
     assert "SENPAI_PYTHON=/opt/senpai-venv/bin/python" in dockerfile
     assert "UV_PYTHON=/opt/senpai-venv/bin/python" in dockerfile
     assert "UV_PROJECT_ENVIRONMENT" not in dockerfile
@@ -161,10 +205,18 @@ def test_images_install_the_runner_and_protect_runtime_assets(role: str):
     ):
         assert f"COPY {source} {destination}" in root_setup
     for command in ("chown -R root:root", "chmod -R a-w"):
-        protected = root_setup.split(command, 1)[1].split("&&", 1)[0]
+        protected = " ".join(
+            part.split("&&", 1)[0] for part in root_setup.split(command)[1:]
+        )
         assert "/opt/senpai-venv" in protected
         assert '"$SENPAI_AGENT_DIR"' in protected
         assert '"$SENPAI_PLUGIN"' in protected
+    # The venv is read-only before the runner is installed into it, so only the
+    # files the runner layer adds are left to protect.
+    assert root_setup.index("chmod -R a-w /opt/senpai-venv") < root_setup.index(
+        "COPY senpai_agent /tmp/senpai/senpai_agent"
+    )
+    assert "find /opt/senpai-venv -perm /0222 -exec chmod a-w {} +" in root_setup
     for user_ownership in root_setup.split("chown -R 10001:10001")[1:]:
         writable = user_ownership.split("&&", 1)[0]
         assert "/opt/senpai-venv" not in writable
@@ -173,7 +225,7 @@ def test_images_install_the_runner_and_protect_runtime_assets(role: str):
 
 
 def test_both_images_record_the_exact_source_revision():
-    for role in ("advisor", "student"):
+    for role in ("advisor", "student", "student-on-base"):
         dockerfile = (ROOT / f"Dockerfile.{role}").read_text(encoding="utf-8")
 
         assert "ARG SENPAI_SOURCE_REVISION=unknown" in dockerfile
@@ -193,6 +245,8 @@ def test_build_workflow_builds_all_images_from_the_exact_checked_out_commit():
     steps = {step["name"]: step for step in build["steps"]}
 
     assert set(roles) == {"advisor", "student", "executor", "cutoff"}
+    for name in ("Checkout", "Extract metadata", "Build and push"):
+        assert steps[name]["if"] == "steps.image.outputs.build == 'true'"
     assert events["pull_request"] == {}
     assert workflow["env"]["SOURCE_REVISION"] == (
         "${{ github.event.pull_request.head.sha || github.sha }}"
@@ -212,6 +266,78 @@ def test_build_workflow_builds_all_images_from_the_exact_checked_out_commit():
         "SENPAI_SOURCE_REVISION=${{ env.SOURCE_REVISION }}"
         in build_inputs["build-args"]
     )
+
+
+CODE_CHANGES = ["senpai_agent/controller.py", "plugins/senpai/SKILL.md", "Dockerfile.advisor"]
+
+
+@pytest.mark.parametrize(
+    ("job", "role", "event", "changed", "expected"),
+    [
+        ("build", "student", "push", [], True),
+        ("build", "student", "workflow_dispatch", [], True),
+        ("build", "advisor", "pull_request", CODE_CHANGES, True),
+        ("build", "student", "pull_request", CODE_CHANGES, False),
+        ("build", "student", "pull_request", None, True),
+        ("build", "student", "pull_request", ["Dockerfile.student"], True),
+        ("build", "student", "pull_request", ["Dockerfile.student-on-base"], False),
+        ("build", "student", "pull_request", ["uv.lock"], True),
+        ("build", "student", "pull_request", ["pyproject.toml"], True),
+        ("build", "student", "pull_request", ["scripts/senpai-gpu-smoke-test.py"], True),
+        ("build", "student", "pull_request", [".github/workflows/build.yaml"], True),
+        ("build-student-on-base", None, "push", [], True),
+        ("build-student-on-base", None, "pull_request", CODE_CHANGES, False),
+        ("build-student-on-base", None, "pull_request", None, True),
+        ("build-student-on-base", None, "pull_request", ["Dockerfile.student"], False),
+        ("build-student-on-base", None, "pull_request", ["Dockerfile.student-on-base"], True),
+        ("build-student-on-base", None, "pull_request", ["uv.lock"], True),
+    ],
+)
+def test_student_images_skip_only_when_the_file_list_rules_out_input_changes(
+    tmp_path: Path,
+    job: str,
+    role: str | None,
+    event: str,
+    changed: list[str] | None,
+    expected: bool,
+):
+    workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "build.yaml").read_text(encoding="utf-8")
+    )
+    step = workflow["jobs"][job]["steps"][0]
+    assert step["id"] == "image"
+
+    # Stand in for the GitHub API listing of the pull request's files.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    response = (
+        "exit 1" if changed is None
+        else f"printf '%s\\n' {' '.join(shlex.quote(name) for name in changed)}"
+    )
+    gh.write_text(
+        "#!/bin/sh\n"
+        'test "$1 $2 $3 $4" = "api --paginate repos/wandb/senpai/pulls/7/files --jq" || exit 9\n'
+        f"{response}\n"
+    )
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "IMAGE_INPUTS": step["env"]["IMAGE_INPUTS"],
+        "EVENT_NAME": event,
+        "PULL_REQUEST_FILES": "repos/wandb/senpai/pulls/7/files",
+        "GITHUB_OUTPUT": str(output),
+    }
+    if role is not None:
+        env["ROLE"] = role
+
+    subprocess.run(["bash", "-e", "-c", step["run"]], check=True, env=env)
+
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert outputs["build"] == str(expected).lower()
 
 
 def test_runtime_workflow_uses_the_lockfile_uv_and_exa_versions():
@@ -409,6 +535,78 @@ def test_target_environment_setup_does_not_execute_target_code(
     assert value == "target dependency"
 
 
+def test_student_target_environment_sees_a_virtualenv_base_and_its_editable_installs(
+    tmp_path: Path,
+):
+    # Mirror a judge image whose packages live in a virtual environment.
+    base = tmp_path / "base image env"
+    subprocess.run([sys.executable, "-P", "-m", "venv", str(base)], check=True)
+    base_python = base / "bin" / "python"
+    base_site = Path(subprocess.check_output(
+        [str(base_python), "-I", "-c", "import site; print(site.getsitepackages()[0])"],
+        text=True,
+    ).strip())
+    (base_site / "base_package.py").write_text("VALUE = 'from the base image'\n")
+    editable_source = tmp_path / "editable source"
+    editable_source.mkdir()
+    (editable_source / "editable_package.py").write_text("VALUE = 'editable'\n")
+    (base_site / "__editable__.editable_package.pth").write_text(f"{editable_source}\n")
+
+    home = tmp_path / "home"
+    target = home / ".venvs" / "senpai-target"
+    workspace = tmp_path / "target"
+    workspace.mkdir()
+    exposure = tmp_path / "target-code-executed"
+    (workspace / "site.py").write_text(
+        f"from pathlib import Path; Path({str(exposure)!r}).touch()\n"
+    )
+    setup = target_environment_setup("student")
+    environment = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(home),
+        # The base-image branch must not need Senpai's own interpreter.
+        "SENPAI_PYTHON": str(tmp_path / "missing-senpai-python"),
+        "SENPAI_TARGET_BASE_PYTHON": str(base_python),
+    }
+
+    target_pip = target / "bin" / "pip"
+    for _ in range(2):  # A restarted container keeps the existing environment.
+        subprocess.run(
+            ["bash", "-e", "-c", setup], cwd=workspace, env=environment, check=True
+        )
+        # A launcher the target already has, here marked after the first run, is kept.
+        if "# kept" not in target_pip.read_text():
+            target_pip.write_text(target_pip.read_text() + "# kept\n")
+
+    assert not exposure.exists(), "trusted bootstrap executed target-controlled code"
+    result = subprocess.check_output(
+        [
+            str(target / "bin" / "python"), "-c",
+            "import json, sys, base_package, editable_package; "
+            "print(json.dumps([sys.prefix, base_package.VALUE, editable_package.VALUE]))",
+        ],
+        cwd=tmp_path,
+        text=True,
+    )
+    prefix, base_value, editable_value = json.loads(result)
+    assert Path(prefix).resolve() == target.resolve()
+    assert (base_value, editable_value) == ("from the base image", "editable")
+    assert not list(target.rglob("senpai-runtime.pth"))
+
+    # A bare pip runs the target interpreter, which finds the base image's pip
+    # and installs into the target environment rather than the trusted runtime.
+    launcher = target_pip.read_text()
+    assert launcher.startswith("#!/bin/sh\n") and '"$(dirname "$0")/python" -m pip' in launcher
+    assert launcher.endswith("# kept\n")
+    assert os.access(target_pip, os.X_OK)
+    version = subprocess.check_output(
+        [str(target_pip), "--version"], cwd=tmp_path, text=True,
+        env={"PATH": os.environ["PATH"], "HOME": str(home)},
+    )
+    assert version.startswith("pip ")
+    assert str(base_site.resolve()) in str(Path(version.split(" from ", 1)[1].split(" (", 1)[0]).resolve())
+
+
 @pytest.mark.parametrize("role", ["advisor", "student"])
 def test_target_packages_and_shared_console_scripts_use_target_environment(
     tmp_path: Path, role: str,
@@ -560,6 +758,24 @@ def test_role_probes_query_http_without_starting_a_process(role: str):
         "failureThreshold": 5,
         "terminationGracePeriodSeconds": 75,
     }
+
+
+@pytest.mark.parametrize("role", ["advisor", "student"])
+def test_liveness_probe_cannot_preempt_the_supervisor_lease(role: str):
+    probe = container_for(load_kubernetes_template(f"{role}-deployment.yaml"))[
+        "livenessProbe"
+    ]
+    supervisor = SupervisorConfig()
+    # /healthz fails only once the controller lease is overdue, and the
+    # supervisor stops an overdue worker itself. The kubelet must restart the
+    # container only when that bounded, logged cleanup did not finish.
+    earliest_kubelet_restart = probe["periodSeconds"] * (probe["failureThreshold"] - 1)
+    supervisor_exit = (
+        supervisor.check_interval_seconds + supervisor.terminate_grace_seconds
+    )
+
+    assert earliest_kubelet_restart > supervisor_exit
+    assert probe["terminationGracePeriodSeconds"] > supervisor.terminate_grace_seconds
 
 
 def test_role_entrypoints_default_openhands_turns_to_two_hours_of_inactivity():

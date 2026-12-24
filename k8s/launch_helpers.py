@@ -15,12 +15,15 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 
+import yaml
 from dotenv import dotenv_values
 
 PROGRAM_CONTEXT_ANNOTATION = "senpai.wandb.com/program-context-secret"
@@ -536,6 +539,20 @@ def render_template(template: str, replacements: dict[str, str]) -> str:
     )
 
 
+def yaml_insertion(value: dict | list, indentation: int) -> str:
+    """Render YAML in place of a ``# {{PLACEHOLDER}}`` template comment, or nothing.
+
+    The comment line becomes ``# enabled`` and the serialized value follows it at
+    the indentation of the surrounding YAML, so an empty value leaves the
+    template's commented placeholder inert.
+    """
+    if not value:
+        return ""
+    return "enabled\n" + textwrap.indent(
+        yaml.safe_dump(value, sort_keys=False).rstrip(), " " * indentation
+    )
+
+
 def render_configmap(name: str, labels: dict[str, str], data: dict[str, str]) -> str:
     """Generate a ConfigMap YAML document."""
     lines = [
@@ -563,6 +580,57 @@ def target_repo_slug(url: str) -> str:
     return url.split("github.com", 1)[-1].lstrip(":/").removesuffix(".git")
 
 
+PREFLIGHT_HTTP_ATTEMPTS = 3
+PREFLIGHT_RETRY_DELAY_SECONDS = 1.0
+
+
+def _transient_network_reason(error: OSError) -> str:
+    """Describe a retryable connection-level failure, or return "" otherwise.
+
+    Connect and read timeouts and socket errors (refused, reset, DNS) are
+    transient. An HTTP error response is an answer, not a network failure, and
+    a URLError without an OSError reason (an unknown URL type, say) is a bug.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return ""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, OSError):
+        return str(reason) or type(reason).__name__
+    return ""
+
+
+def _read_with_retries(
+    req: urllib.request.Request,
+    timeout: float,
+    label: str,
+    *,
+    attempts: int = PREFLIGHT_HTTP_ATTEMPTS,
+) -> bytes:
+    """Open req and read its body, retrying transient network failures.
+
+    Every attempt opens a fresh connection, so one dropped connect no longer
+    fails the whole preflight. The last failure is re-raised unchanged so
+    callers keep their existing error messages.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except OSError as error:
+            reason = _transient_network_reason(error)
+            if not reason or attempt >= attempts:
+                raise
+        delay = PREFLIGHT_RETRY_DELAY_SECONDS * attempt
+        print(
+            f"  {label}: {reason}; retrying in {delay:g}s "
+            f"(attempt {attempt + 1} of {attempts})",
+            flush=True,
+        )
+        time.sleep(delay)
+
+
 def _github_api(
     path: str,
     token: str,
@@ -570,7 +638,9 @@ def _github_api(
     method: str = "GET",
     data: bytes | None = None,
     timeout: int = 10,
+    idempotent: bool = False,
 ) -> dict:
+    """Call the GitHub REST API. GETs and idempotent writes retry network failures."""
     req = urllib.request.Request(
         f"https://api.github.com{path}",
         data=data,
@@ -582,9 +652,11 @@ def _github_api(
             "User-Agent": "senpai-launch-preflight",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read()
-        return json.loads(body or b"{}")
+    attempts = PREFLIGHT_HTTP_ATTEMPTS if idempotent or method == "GET" else 1
+    body = _read_with_retries(
+        req, timeout, f"GitHub API {method} {path}", attempts=attempts
+    )
+    return json.loads(body or b"{}")
 
 
 def _branch_api_path(slug: str, branch: str) -> str:
@@ -725,6 +797,7 @@ LAUNCH_CREDENTIAL_ENV_NAMES = (
     "GITHUB_TOKEN",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
+    "CUSTOM_OPENAI_API_KEY",
     "EXA_API_KEY",
     "WANDB_API_KEY",
 )
@@ -817,6 +890,13 @@ def resolve_openai_api_key(dotenv_path: Path) -> str:
     return resolve_required_secret(dotenv_path, "OPENAI_API_KEY", "OpenAI API key")
 
 
+def resolve_custom_openai_api_key(dotenv_path: Path) -> str:
+    """Resolve the custom endpoint key: $CUSTOM_OPENAI_API_KEY → .env → hard error."""
+    return resolve_required_secret(
+        dotenv_path, "CUSTOM_OPENAI_API_KEY", "custom OpenAI-compatible endpoint key"
+    )
+
+
 def resolve_exa_api_key(dotenv_path: Path) -> str:
     """Resolve the Exa API key: $EXA_API_KEY → .env → hard error."""
     return resolve_required_secret(dotenv_path, "EXA_API_KEY", "Exa API key")
@@ -835,6 +915,7 @@ def render_launch_secret(
     *,
     anthropic_api_key: str | None = None,
     openai_api_key: str | None = None,
+    custom_openai_api_key: str | None = None,
     custom_secrets: dict[str, str],
     immutable: bool = False,
 ) -> str:
@@ -848,6 +929,8 @@ def render_launch_secret(
         credentials["anthropic-api-key"] = anthropic_api_key
     if openai_api_key is not None:
         credentials["openai-api-key"] = openai_api_key
+    if custom_openai_api_key is not None:
+        credentials["custom-openai-api-key"] = custom_openai_api_key
     credentials.update(custom_secrets)
     encoded = {
         name: base64.b64encode(value.encode()).decode()
@@ -904,14 +987,16 @@ def _preflight_http(
 ) -> object:
     print(f"Preflight: checking {name}", flush=True)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read())
+        payload = json.loads(_read_with_retries(req, timeout, name))
     except urllib.error.HTTPError as e:
         sys.exit(
             f"ERROR: {name} failed: HTTP {e.code}: {_api_error_summary(e, secret)}"
         )
     except urllib.error.URLError as e:
         sys.exit(f"ERROR: {name} failed: {e.reason}")
+    except OSError as e:
+        # The connection opened, then the read timed out or was reset.
+        sys.exit(f"ERROR: {name} failed: {e}")
     print(f"  OK — {name} authenticated")
     return payload
 
@@ -939,6 +1024,66 @@ def preflight_check_openai_api_key(api_key: str) -> None:
         },
     )
     _preflight_http("OpenAI API key", req, api_key, timeout=10)
+
+
+def preflight_check_custom_openai(
+    api_key: str,
+    base_url: str,
+    served_model: str,
+    reasoning_efforts: Sequence[str],
+    context_tokens: int,
+) -> None:
+    """Verify the endpoint key, served model, context window, and effort values."""
+    base_url = base_url.rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "senpai-launch-preflight",
+    }
+    response = _preflight_http(
+        "custom OpenAI-compatible endpoint",
+        urllib.request.Request(f"{base_url}/models", headers=headers),
+        api_key,
+        timeout=15,
+    )
+    if not isinstance(response, dict) or not isinstance(response.get("data"), list):
+        sys.exit("ERROR: custom OpenAI-compatible endpoint returned an invalid models response")
+    served = {
+        entry["id"]: entry
+        for entry in response["data"]
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+    if served_model not in served:
+        available = ", ".join(sorted(served)) or "<none>"
+        sys.exit(
+            f"ERROR: custom OpenAI-compatible endpoint does not serve {served_model}; "
+            f"available: {available}"
+        )
+    server_limit = served[served_model].get("max_model_len")
+    if isinstance(server_limit, int) and context_tokens > server_limit:
+        sys.exit(
+            f"ERROR: --custom_openai_context_tokens={context_tokens} exceeds "
+            f"the server's max_model_len={server_limit} for {served_model}"
+        )
+    # The server owns its effort vocabulary, so send each configured value once.
+    for effort in reasoning_efforts:
+        payload = {
+            "model": served_model,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 1,
+            "reasoning_effort": effort,
+        }
+        _preflight_http(
+            f"custom OpenAI-compatible reasoning_effort={effort}",
+            urllib.request.Request(
+                f"{base_url}/chat/completions",
+                data=json.dumps(payload).encode(),
+                headers={**headers, "Content-Type": "application/json"},
+                method="POST",
+            ),
+            api_key,
+            timeout=60,
+        )
+    print(f"  OK — serves {served_model}")
 
 
 def preflight_check_exa_api_key(api_key: str) -> None:
@@ -985,8 +1130,7 @@ def preflight_check_wandb_api_key(api_key: str) -> None:
     )
     print("Preflight: checking W&B API key", flush=True)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read())
+        payload = json.loads(_read_with_retries(req, 10, "W&B API key"))
     except urllib.error.HTTPError as error:
         sys.exit(
             "ERROR: W&B API key failed: "
@@ -994,6 +1138,8 @@ def preflight_check_wandb_api_key(api_key: str) -> None:
         )
     except urllib.error.URLError as error:
         sys.exit(f"ERROR: W&B API key failed: {error.reason}")
+    except OSError as error:
+        sys.exit(f"ERROR: W&B API key failed: {error}")
     if not payload.get("data", {}).get("viewer"):
         errors = json.dumps(payload.get("errors", []), sort_keys=True)
         errors = _redact_secrets(errors, api_key, basic_auth)
@@ -1031,7 +1177,14 @@ def preflight_check_target_repo_access(target_repo_url: str, token: str) -> None
         }
     ).encode()
     try:
-        _github_api(f"/repos/{slug}/git/refs", token, method="POST", data=payload)
+        # The impossible sha makes this probe idempotent: it can never create a ref.
+        _github_api(
+            f"/repos/{slug}/git/refs",
+            token,
+            method="POST",
+            data=payload,
+            idempotent=True,
+        )
     except urllib.error.HTTPError as error:
         if error.code == 422:
             print(f"  OK — token has Contents write access to {slug}")

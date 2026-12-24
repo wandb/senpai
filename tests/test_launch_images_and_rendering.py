@@ -12,6 +12,7 @@ import yaml
 from git_workflow_support import commit_file, git, repository
 from launch_test_support import (
     ADVISOR_IMAGE,
+    CUSTOM_OPENAI_MODEL,
     ROOT,
     REVISION,
     STUDENT_IMAGE,
@@ -42,7 +43,8 @@ def test_default_config_exposes_every_model_profile_and_effort():
         "fast_reasoning_effort": "medium",
         "frontier_model": "anthropic/claude-opus-5-5",
         "frontier_reasoning_effort": "max",
-        "compaction_trigger_tokens": 200_000,
+        "compaction_trigger_tokens": 600_000,
+        "compaction_trigger_events": 400,
     }.items() <= config.items()
     assert config["program_path"] == ""
     assert "custom_secret_env_names" not in config
@@ -645,6 +647,7 @@ def test_role_model_configuration_preserves_the_configured_efforts():
         frontier_model="openai/gpt-5.6-sol",
         frontier_reasoning_effort="max",
         compaction_trigger_tokens=180_000,
+        compaction_trigger_events=600,
     )
 
     advisor_config, _deployment, _secret = render_role("advisor", args)
@@ -664,6 +667,77 @@ def test_role_model_configuration_preserves_the_configured_efforts():
         assert config["SENPAI_OPENHANDS_FRONTIER_MODEL"] == args.frontier_model
         assert config["SENPAI_OPENHANDS_FRONTIER_REASONING_EFFORT"] == "max"
         assert config["SENPAI_COMPACTION_TRIGGER_TOKENS"] == "180000"
+        assert config["SENPAI_COMPACTION_TRIGGER_EVENTS"] == "600"
+        assert config["SENPAI_CHILD_COMPACTION_TRIGGER_TOKENS"] == "180000"
+        assert config["SENPAI_CHILD_COMPACTION_TRIGGER_EVENTS"] == "600"
+
+
+def test_each_role_gets_its_own_compaction_trigger_and_children_the_shared_one():
+    args = launch_args(
+        compaction_trigger_tokens=160_000,
+        compaction_trigger_events=500,
+        advisor_compaction_trigger_tokens=800_000,
+        student_compaction_trigger_events=300,
+    )
+
+    advisor_config, _deployment, _secret = render_role("advisor", args)
+    student_config, _deployment, _secret = render_role("student", args)
+    advisor = yaml.safe_load(advisor_config)["data"]
+    student = yaml.safe_load(student_config)["data"]
+
+    assert advisor["SENPAI_COMPACTION_TRIGGER_TOKENS"] == "800000"
+    assert advisor["SENPAI_COMPACTION_TRIGGER_EVENTS"] == "500"
+    assert student["SENPAI_COMPACTION_TRIGGER_TOKENS"] == "160000"
+    assert student["SENPAI_COMPACTION_TRIGGER_EVENTS"] == "300"
+    for config in (advisor, student):
+        assert config["SENPAI_CHILD_COMPACTION_TRIGGER_TOKENS"] == "160000"
+        assert config["SENPAI_CHILD_COMPACTION_TRIGGER_EVENTS"] == "500"
+
+
+def test_role_compaction_triggers_parse_from_yaml_and_cli(monkeypatch, tmp_path):
+    config_path = tmp_path / "senpai.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "tag": "config-test",
+                "target_repo_url": "https://github.com/example/problem.git",
+                "compaction_trigger_tokens": 160_000,
+                "advisor_compaction_trigger_tokens": 800_000,
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["launch.py", "--student_compaction_trigger_events", "300"]
+    )
+
+    args = launch.sp.parse(launch.Args, config_path=str(config_path))
+
+    assert args.advisor_compaction_trigger_tokens == 800_000
+    assert args.advisor_compaction_trigger_events is None
+    assert args.student_compaction_trigger_tokens is None
+    assert args.student_compaction_trigger_events == 300
+    assert launch.compaction_trigger(args, "student", "tokens") == (
+        "compaction_trigger_tokens",
+        160_000,
+    )
+
+
+def test_students_receive_the_training_log_stall_interval_from_the_launch_config():
+    _config, _deployment, _secret = render_role("advisor")
+    student_config, _deployment, _secret = render_role("student")
+    student = yaml.safe_load(student_config)["data"]
+    advisor = yaml.safe_load(_config)["data"]
+
+    assert student["SENPAI_TRAINING_LOG_STALL_SECONDS"] == "1800"
+    assert "SENPAI_TRAINING_LOG_STALL_SECONDS" not in advisor
+
+    tuned, _deployment, _secret = render_role(
+        "student", launch_args(training_log_stall_seconds=2400)
+    )
+    assert yaml.safe_load(tuned)["data"]["SENPAI_TRAINING_LOG_STALL_SECONDS"] == "2400"
+
+    with pytest.raises(SystemExit, match="training_log_stall_seconds must be at least 1"):
+        launch.validate_timing_args(launch_args(training_log_stall_seconds=0))
 
 
 def test_launch_rejects_a_compaction_trigger_below_provider_minimum():
@@ -673,17 +747,124 @@ def test_launch_rejects_a_compaction_trigger_below_provider_minimum():
         launch.validate_model_config(args)
 
 
+def test_launch_rejects_an_event_trigger_the_condenser_cannot_split():
+    args = launch_args(compaction_trigger_events=11)
+
+    with pytest.raises(SystemExit, match="must be at least 12"):
+        launch.validate_model_config(args)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "message"),
+    [
+        ("advisor_compaction_trigger_tokens", 49_999, "at least 50000"),
+        ("advisor_compaction_trigger_events", 11, "at least 12"),
+        ("student_compaction_trigger_tokens", 49_999, "at least 50000"),
+        ("student_compaction_trigger_events", 11, "at least 12"),
+    ],
+)
+def test_launch_applies_the_compaction_minimums_to_each_role(setting, value, message):
+    with pytest.raises(SystemExit, match=f"--{setting} must be {message}"):
+        launch.validate_model_config(launch_args(**{setting: value}))
+
+
+def test_a_students_only_launch_ignores_the_advisor_compaction_trigger():
+    launch.validate_model_config(
+        launch_args(advisor=False, advisor_compaction_trigger_tokens=49_999)
+    )
+
+
+def custom_openai_launch_args(**overrides) -> launch.Args:
+    model = "custom_openai/served-model"
+    values = {
+        "student_model": model,
+        "student_reasoning_effort": "xhigh",
+        "smart_model": model,
+        "smart_reasoning_effort": "xhigh",
+        "fast_model": model,
+        "fast_reasoning_effort": "low",
+        "custom_openai_base_url": "https://inference.example.test/v1",
+        "custom_openai_context_tokens": 262_144,
+        "custom_openai_max_output_tokens": 65_536,
+    }
+    values.update(overrides)
+    return launch_args(**values)
+
+
+def test_launch_warns_when_the_token_trigger_is_not_below_the_input_limit(capsys):
+    # The SDK caps the condenser's trigger at the 196,608-token input limit, so
+    # a 200000 trigger would leave no headroom for token-count error.
+    launch.validate_model_config(
+        custom_openai_launch_args(compaction_trigger_tokens=200_000)
+    )
+
+    warning = capsys.readouterr().err
+    assert "WARNING: --compaction_trigger_tokens 200000" in warning
+    assert "input limit of 196608 tokens" in warning
+
+
+def test_launch_stays_quiet_when_the_token_trigger_leaves_headroom(capsys):
+    launch.validate_model_config(
+        custom_openai_launch_args(compaction_trigger_tokens=160_000)
+    )
+
+    assert capsys.readouterr().err == ""
+
+
+def test_a_large_advisor_trigger_on_a_native_model_beside_custom_openai_students(
+    capsys,
+):
+    launch.validate_model_config(
+        custom_openai_launch_args(
+            advisor_model="openai/gpt-6-astra",
+            advisor_compaction_trigger_tokens=800_000,
+            frontier_model="openai/gpt-6-astra",
+            compaction_trigger_tokens=160_000,
+        )
+    )
+
+    assert capsys.readouterr().err == ""
+
+
+def test_the_warning_names_the_role_setting_a_custom_openai_role_uses(capsys):
+    launch.validate_model_config(
+        custom_openai_launch_args(
+            compaction_trigger_tokens=160_000,
+            student_compaction_trigger_tokens=200_000,
+        )
+    )
+
+    warning = capsys.readouterr().err
+    assert "WARNING: --student_compaction_trigger_tokens 200000" in warning
+    assert warning.count("WARNING:") == 1
+
+
+def test_custom_openai_children_are_checked_against_the_shared_trigger(capsys):
+    launch.validate_model_config(
+        custom_openai_launch_args(
+            compaction_trigger_tokens=200_000,
+            student_compaction_trigger_tokens=160_000,
+        )
+    )
+
+    warning = capsys.readouterr().err
+    assert "WARNING: --compaction_trigger_tokens 200000" in warning
+    assert "student_compaction_trigger_tokens" not in warning
+
+
 def test_openai_ultra_launch_value_is_rejected():
     args = launch_args(
         frontier_model="openai/gpt-5.6-sol",
         frontier_reasoning_effort="ultra",
     )
 
-    with pytest.raises(SystemExit, match="must be one of"):
+    with pytest.raises(SystemExit, match="choose one of"):
         launch.validate_model_config(args)
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-5", "openai/gpt-6-astra"])
+@pytest.mark.parametrize(
+    "model", ["anthropic/claude-opus-5-5", "openai/gpt-6-astra", "openai/gpt-6.3-astra"]
+)
 def test_launch_accepts_max_for_every_model_profile(model):
     args = launch_args(
         advisor_model=model,
@@ -772,17 +953,115 @@ def test_wandb_gateway_is_rendered_for_every_role():
     launch.validate_model_config(args)
 
 
+def custom_openai_args(**overrides) -> launch.Args:
+    return launch_args(
+        **{
+            "student_model": CUSTOM_OPENAI_MODEL,
+            "student_reasoning_effort": "xhigh",
+            "smart_model": CUSTOM_OPENAI_MODEL,
+            "smart_reasoning_effort": "xhigh",
+            "fast_model": CUSTOM_OPENAI_MODEL,
+            "fast_reasoning_effort": "low",
+            "frontier_model": "anthropic/claude-fable-5-1",
+            "frontier_reasoning_effort": "max",
+            "custom_openai_base_url": "https://inference.example.test/v1",
+            "custom_openai_context_tokens": 100_000,
+            "custom_openai_canonical_model": "deepseek/deepseek-v4.1-flash",
+            **overrides,
+        }
+    )
+
+
+def test_custom_openai_endpoint_is_rendered_for_every_role_that_uses_it():
+    args = custom_openai_args()
+
+    for role in ("advisor", "student"):
+        configmap, deployment, secret = render_role(role, args)
+        config = yaml.safe_load(configmap)["data"]
+        environment = yaml.safe_load(deployment)["spec"]["template"]["spec"][
+            "containers"
+        ][0]["env"]
+        assert {
+            key: value for key, value in config.items() if "CUSTOM_OPENAI" in key
+        } == {
+            "SENPAI_CUSTOM_OPENAI_BASE_URL": "https://inference.example.test/v1",
+            "SENPAI_CUSTOM_OPENAI_CONTEXT_TOKENS": "100000",
+            "SENPAI_CUSTOM_OPENAI_MAX_OUTPUT_TOKENS": "65536",
+            "SENPAI_CUSTOM_OPENAI_CANONICAL_MODEL": "deepseek/deepseek-v4.1-flash",
+        }
+        assert {
+            "name": "CUSTOM_OPENAI_API_KEY",
+            "valueFrom": {
+                "secretKeyRef": {
+                    "name": "senpai-launch-secrets-test-track",
+                    "key": "custom-openai-api-key",
+                }
+            },
+        } in environment
+        assert "custom-openai-api-key" in yaml.safe_load(secret)["data"]
+
+    launch.validate_model_config(args)
+    assert launch.custom_openai_served_model(args) == (
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    )
+    assert launch.custom_openai_efforts(args) == ["low", "xhigh"]
+
+
+def test_roles_without_custom_openai_models_omit_the_endpoint():
+    configmap, _deployment, _secret = render_role(
+        "advisor",
+        custom_openai_args(
+            smart_model="anthropic/claude-opus-5-5",
+            fast_model="anthropic/claude-sonnet-5",
+            fast_reasoning_effort="medium",
+        ),
+    )
+
+    assert not any(
+        "CUSTOM_OPENAI" in key for key in yaml.safe_load(configmap)["data"]
+    )
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"advisor_reasoning_effort": "extreme"}, "must be one of"),
+        ({"custom_openai_base_url": ""}, "custom_openai_base_url must be an http"),
+        (
+            {"custom_openai_base_url": "inference.example.test/v1"},
+            "custom_openai_base_url must be an http",
+        ),
+        ({"custom_openai_context_tokens": 0}, "context_tokens must exceed"),
+        ({"custom_openai_max_output_tokens": 0}, "must be positive"),
+        ({"custom_openai_max_output_tokens": 100_000}, "context_tokens must exceed"),
+        (
+            {
+                "custom_openai_context_tokens": 40_000,
+                "custom_openai_max_output_tokens": 32_768,
+            },
+            "by at least 16384",
+        ),
+        (
+            {"fast_model": "custom_openai/Qwen/Qwen3-Coder"},
+            "share one served model",
+        ),
+    ],
+)
+def test_launch_rejects_an_incomplete_custom_openai_endpoint(overrides, message):
+    with pytest.raises(SystemExit, match=message):
+        launch.validate_model_config(custom_openai_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"advisor_reasoning_effort": "extreme"}, "choose one of"),
         ({"student_model": "openai/gpt-6-astra", "student_reasoning_effort": "none"}, "unsupported for"),
         (
             {
                 "advisor_model": "anthropic/claude-opus-4-8",
                 "advisor_reasoning_effort": "ultra",
             },
-            "must be one of",
+            "choose one of",
         ),
         (
             {
@@ -804,6 +1083,7 @@ def test_launch_rejects_unsupported_reasoning_effort(overrides, message):
         ("anthropic/claude-opus-4-8", "ANTHROPIC_API_KEY", "anthropic-api-key"),
         ("openai/gpt-5.6-sol", "OPENAI_API_KEY", "openai-api-key"),
         ("wandb/zai-org/GLM-5.2", "WANDB_API_KEY", "wandb-api-key"),
+        (CUSTOM_OPENAI_MODEL, "CUSTOM_OPENAI_API_KEY", "custom-openai-api-key"),
     ],
 )
 def test_roles_mount_only_the_provider_used_by_their_models(

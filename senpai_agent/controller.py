@@ -6,12 +6,12 @@ import os
 import random
 import signal
 import sys
+import threading
 import time
 from base64 import b64decode
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol
@@ -29,6 +29,10 @@ from senpai_agent.inbox import (
     InboxTurnQuarantined,
     PersistentInbox,
 )
+from senpai_agent.inference_heartbeat import (
+    InferenceStateCallback,
+    ModelRequestDeadlineExceeded,
+)
 from senpai_agent.local_events import LocalEvent, LocalEventStore
 from senpai_agent.mailbox import (
     CompositeMailbox,
@@ -45,12 +49,14 @@ from senpai_agent.monitor import (
     WandbMetricSource,
 )
 from senpai_agent.PROMPTS import (
+    ASSIGNMENT_SUPERSEDED_PROMPT,
     CONTEXT_RECOVERY_PROMPT,
     CONTINUATION_CONTROLLER_PROMPT,
     INITIAL_CONTROLLER_PROMPT,
     OPERATOR_INSTRUCTIONS_PROMPT,
     render_prompt,
 )
+from senpai_agent.provider_retry import retry_after_seconds
 from senpai_agent.secrets import PRIVATE_CREDENTIAL_FD_ENVS, set_process_nondumpable
 from senpai_agent.state import (
     AssignmentConversationRegistry,
@@ -63,10 +69,15 @@ from senpai_agent.supervisor import LEASE_ENV, ProgressLease
 from senpai_agent.workspace import StudentWorkspaceReconciler, WorkspaceDivergence
 
 
+# Delivered when first observed and again only after the condition clears and
+# returns. Student availability is one: a student with no assignment is told
+# once, not every poll, so an idle roster does not wake the advisor for nothing.
 _EDGE_TRIGGERED_EVENT_KINDS = EXACT_ONCE_EVENT_KINDS | {
     "research_base_changed",
     "student_assignment_comment",
+    "student_available_for_assignment",
 }
+_SUPERSEDED_NOTICE_PREFIX = "assignment_superseded:"
 _ACTIVITY_LEASE_RENEWAL_SECONDS = 30
 _LLM_PROVIDER_COOLDOWN_SECONDS = (30.0, 60.0, 120.0, 240.0, 300.0)
 
@@ -81,6 +92,7 @@ class TurnResult:
 class ProviderFailure:
     retryable: bool
     retry_after: float = 0
+    refund_inference_attempt: bool = True
 
 
 class ConversationRecoveryExhausted(RuntimeError):
@@ -134,40 +146,18 @@ def _exception_chain(error: BaseException) -> Iterator[BaseException]:
             pending.append(linked)
 
 
-def _retry_after_seconds(error: BaseException, now: float) -> float:
-    value = getattr(error, "retry_after", None)
-    if value is None:
-        value = next(
-            (
-                header
-                for headers in (
-                    getattr(error, "litellm_response_headers", None),
-                    getattr(error, "headers", None),
-                    getattr(getattr(error, "response", None), "headers", None),
-                )
-                if headers
-                for name, header in headers.items()
-                if str(name).casefold() == "retry-after"
-            ),
-            None,
-        )
-    if value is None:
-        return 0
-    try:
-        return max(0, float(value))
-    except (TypeError, ValueError):
-        try:
-            return max(0, parsedate_to_datetime(str(value)).timestamp() - now)
-        except (TypeError, ValueError, OverflowError):
-            return 0
-
-
 def _provider_failure(error: Exception, now: float) -> ProviderFailure | None:
     from openai import OpenAIError
     from openhands.sdk.event.error_classification import FailureKind, classify_error
     from openhands.sdk.llm.exceptions import LLMError
 
     chain = tuple(_exception_chain(error))
+    if any(isinstance(current, ModelRequestDeadlineExceeded) for current in chain):
+        return ProviderFailure(
+            retryable=True,
+            retry_after=max(retry_after_seconds(current, now) for current in chain),
+            refund_inference_attempt=False,
+        )
     if not any(isinstance(current, (LLMError, OpenAIError)) for current in chain):
         return None
     kinds = {
@@ -181,7 +171,7 @@ def _provider_failure(error: Exception, now: float) -> ProviderFailure | None:
     if kinds & {FailureKind.RATE_LIMIT, FailureKind.TRANSIENT}:
         return ProviderFailure(
             retryable=True,
-            retry_after=max(_retry_after_seconds(current, now) for current in chain),
+            retry_after=max(retry_after_seconds(current, now) for current in chain),
         )
     return ProviderFailure(retryable=False)
 
@@ -231,10 +221,14 @@ def _activity_lease(
 
 def _inference_state_lease(
     progress: ProgressLease,
-) -> Callable[[float | None, float | None], None]:
-    def publish(started_at: float | None, heartbeat_at: float | None) -> None:
+) -> InferenceStateCallback:
+    def publish(
+        started_at: float | None,
+        heartbeat_at: float | None,
+        deadline: float | None,
+    ) -> None:
         try:
-            progress.update_llm_request(started_at, heartbeat_at)
+            progress.update_llm_request(started_at, heartbeat_at, deadline)
         except OSError as error:
             print(
                 f"SENPAI_LEASE_UPDATE_ERROR {type(error).__name__}: {error}",
@@ -254,9 +248,7 @@ class OpenHandsTurnRunner:
         github_mailbox: Mailbox | None = None,
         active_poll_interval_seconds: float = 75,
         on_activity: Callable[[], None] | None = None,
-        on_inference_state: (
-            Callable[[float | None, float | None], None] | None
-        ) = None,
+        on_inference_state: InferenceStateCallback | None = None,
     ):
         self.config = config
         self.full_prompt = full_prompt.strip()
@@ -334,6 +326,7 @@ class OpenHandsTurnRunner:
 
         store_path = local_event_db_path(config)
         map_event = None
+        notice = None
         if config.role == "student":
             registry = AssignmentConversationRegistry(
                 config.state_dir / "student-conversations.json"
@@ -343,6 +336,14 @@ class OpenHandsTurnRunner:
                 conversation_id=conversation_id,
                 registry=registry,
             )
+            assigned = registry.assigned()
+            superseded = registry.key_of(conversation_id)
+            # Stale feedback or monitor signals can resume a superseded
+            # conversation long after its replacement was routed.
+            if superseded in assigned[:-1]:
+                notice = _superseded_notice(
+                    conversation_id, superseded, assigned[-1]
+                )
 
         # A late watcher event may still be pending locally when the next
         # controller prompt carries that same GitHub event. The prompt is the
@@ -350,20 +351,58 @@ class OpenHandsTurnRunner:
         with LocalEventStore(store_path) as store:
             for event_key in event_keys:
                 store.acknowledge(event_key)
-        with ActiveGitHubWatcher(
-            self.github_mailbox,
-            store_path,
-            known_keys=visible_event_keys | event_keys,
-            poll_interval_seconds=self.active_poll_interval_seconds,
-            map_event=map_event,
-        ) as watcher:
-            exit_code = run_turn()
-        with LocalEventStore(store_path) as store:
-            delivered = store.acknowledged(tuple(watcher.enqueued_keys))
+            if notice is not None:
+                store.enqueue(notice)
+        try:
+            with ActiveGitHubWatcher(
+                self.github_mailbox,
+                store_path,
+                known_keys=visible_event_keys | event_keys,
+                poll_interval_seconds=self.active_poll_interval_seconds,
+                map_event=map_event,
+            ) as watcher:
+                exit_code = run_turn()
+            with LocalEventStore(store_path) as store:
+                delivered = store.acknowledged(tuple(watcher.enqueued_keys))
+        finally:
+            _discard_superseded_notices(store_path, inbox, conversation_id)
         return TurnResult(
             exit_code=exit_code,
             delivered_event_keys=frozenset(delivered),
         )
+
+
+def _superseded_notice(
+    conversation_id: UUID, superseded: str, current: str
+) -> LocalEvent:
+    return LocalEvent(
+        kind="assignment_superseded",
+        dedupe_key=f"{_SUPERSEDED_NOTICE_PREFIX}{conversation_id}:{current}",
+        payload={
+            "superseded_assignment_revision": superseded,
+            "current_assignment_revision": current,
+            "instruction": ASSIGNMENT_SUPERSEDED_PROMPT,
+            "parent_conversation_id": str(conversation_id),
+        },
+    )
+
+
+def _discard_superseded_notices(
+    store_path: Path,
+    inbox: PersistentInbox | None,
+    conversation_id: UUID,
+) -> None:
+    """Drop superseded-assignment notices once the turn they steered has ended.
+
+    The event pump moves a notice into the persistent inbox and attaches it to
+    the running turn. One it could not attach, because that turn was already
+    full, must not start a turn of its own later.
+    """
+
+    with LocalEventStore(store_path) as store:
+        store.discard_prefix(_SUPERSEDED_NOTICE_PREFIX)
+    if inbox is not None:
+        inbox.retract_pending_prefix(conversation_id, _SUPERSEDED_NOTICE_PREFIX)
 
 
 def _student_live_event(
@@ -372,6 +411,14 @@ def _student_live_event(
     conversation_id: UUID,
     registry: AssignmentConversationRegistry,
 ) -> LocalEvent | None:
+    if event.kind == "student_assignment":
+        # The new assignment runs in its own conversation after this turn ends;
+        # tell a superseded assignment's running turn to stop instead of acting on it.
+        current = f"{event.payload['assignment_id']}:{event.payload['revision_id']}"
+        running = registry.key_of(conversation_id)
+        if running == current or running not in registry.assigned():
+            return None
+        return _superseded_notice(conversation_id, running, current)
     if event.kind == "student_pr_feedback":
         target = registry.for_assignment(
             str(event.payload["assignment_id"]),
@@ -420,6 +467,7 @@ class Controller:
         sleep: Callable[[float], None] = time.sleep,
         poll_interval_seconds: float = 600,
         jitter_seconds: float = 120,
+        wake: threading.Event | None = None,
     ):
         if min(poll_interval_seconds, jitter_seconds) < 0:
             raise ValueError("poll and jitter intervals must not be negative")
@@ -448,6 +496,9 @@ class Controller:
         self.inbox = inbox or PersistentInbox()
         self.workspace_divergence_state = workspace_divergence_state
         self.sleep = sleep
+        # A local signal, such as a training run reaching a terminal state,
+        # ends the idle sleep early so the next poll delivers it at once.
+        self.wake = wake
         self.poll_interval_seconds = poll_interval_seconds
         self.jitter_seconds = jitter_seconds
         self.event_reminder_seconds = (
@@ -479,6 +530,10 @@ class Controller:
         cycles = 0
         turn_failures: dict[UUID, int] = {}
         while max_cycles is None or cycles < max_cycles:
+            if self.wake is not None:
+                # Anything signalled from here on is caught by the next wait;
+                # anything signalled before is in the records this poll reads.
+                self.wake.clear()
             self._acknowledge_processed_turns()
             self._poll_into_inbox()
             cycle_had_failure = False
@@ -553,6 +608,7 @@ class Controller:
                         cooldown = self.inbox.defer_provider_retry(
                             turn.turn_id,
                             now + delay,
+                            refund_inference_attempt=provider_failure.refund_inference_attempt,
                         )
                         print(
                             "SENPAI_PROVIDER_COOLDOWN "
@@ -631,7 +687,7 @@ class Controller:
             ):
                 self._sleep("provider-cooldown", provider_delay)
             else:
-                self._sleep("sleep", normal_delay)
+                self._sleep("sleep", normal_delay, until_woken=True)
 
     def _provider_cooldown_remaining(self) -> float | None:
         cooldown = self.inbox.provider_cooldown()
@@ -723,6 +779,22 @@ class Controller:
                             )
                             continue
                     batch_events = (*batch_events, conflict.event)
+                except Exception as error:  # noqa: BLE001
+                    # A fetch that failed in transit, or a remote that did not
+                    # answer, says nothing about the workspace. Forget the
+                    # batch so the next poll delivers it again and reconciles
+                    # afresh; exiting would restart the container for nothing.
+                    print(
+                        "SENPAI_RECONCILE_ERROR "
+                        f"conversation_id={conversation_id} "
+                        f"event_keys={','.join(event.dedupe_key for event in batch_events)} "
+                        f"error={type(error).__name__}: {error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    for event in batch_events:
+                        self._visible.pop(event.dedupe_key, None)
+                    continue
                 else:
                     if any(
                         event.kind == "student_assignment" for event in batch_events
@@ -849,11 +921,19 @@ class Controller:
                 completed_turn=completed_turn,
             )
 
-    def _sleep(self, phase: str, seconds: float) -> None:
+    def _sleep(self, phase: str, seconds: float, *, until_woken: bool = False) -> None:
         self._publish_progress(
             phase,
             max(seconds + self.operation_timeout_seconds, 1),
         )
+        if until_woken and self.wake is not None:
+            if self.wake.wait(seconds):
+                print(
+                    f"SENPAI_WAKE phase={phase} reason=training_record",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return
         self.sleep(seconds)
 
     def _has_started(self, conversation_id: UUID) -> bool:
@@ -1041,6 +1121,13 @@ def controller_main(
         runner_config.state_dir / "delivery-inbox.sqlite3",
         legacy_path=runner_config.state_dir / "pending-message-deliveries.json",
     )
+    registry = (
+        AssignmentConversationRegistry(
+            runner_config.state_dir / "student-conversations.json"
+        )
+        if role == "student"
+        else None
+    )
     github_mailbox = GitHubMailbox(
         repo=runner_config.github_repo,
         token=runner_config.github_token,
@@ -1056,6 +1143,7 @@ def controller_main(
             if role == "student"
             else None
         ),
+        conversation_registry=registry,
     )
     mailbox: Mailbox = github_mailbox
     active_github_mailbox: Mailbox = github_mailbox
@@ -1092,14 +1180,12 @@ def controller_main(
                 monitor_store,
             ),
         )
-        registry = AssignmentConversationRegistry(
-            runner_config.state_dir / "student-conversations.json"
-        )
-        conversation_selector = StudentConversationSelector(registry)
+        conversation_selector = StudentConversationSelector(registry, monitor_store)
         reconcile = StudentWorkspaceReconciler(
             runner_config.workspace,
             repo=runner_config.github_repo,
             token=runner_config.github_token,
+            progress=progress,
         )
 
     full_prompt = _full_prompt(env)
@@ -1186,6 +1272,7 @@ def controller_main(
             "POLL_JITTER_S",
             120,
         ),
+        wake=training.wake if training is not None else None,
     )
 
     def interrupt(_signum: int, _frame: object) -> None:

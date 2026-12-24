@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, Self
@@ -21,6 +22,7 @@ from openhands.sdk.tool import (
     register_tool,
 )
 from openhands.tools.browser_use import BrowserToolSet
+from openhands.tools.file_editor import FileEditorTool
 from openhands.tools.terminal import (
     TerminalAction,
     TerminalObservation,
@@ -40,11 +42,17 @@ from senpai_agent.delegation import (
 )
 from senpai_agent.capacity_tool import ClusterCapacityTool
 from senpai_agent.exa_tool import ExaSearchTool
-from senpai_agent.git_workflow import require_clean_training_worktree
+from senpai_agent.worktree_snapshot import (
+    WorktreeSnapshot,
+    require_tracked_changes_committed,
+    snapshot_training_worktree,
+)
 from senpai_agent.github.tools import GitHubWorkflowToolSet
 from senpai_agent.kubernetes_training import KubernetesTrainingSupervisor
 from senpai_agent.monitor import MetricGate, MonitorStore, TrainingMonitorSpec
 from senpai_agent.PROMPTS import MONITOR_TRAINING_STARTED_PROMPT, render_prompt
+from senpai_agent.research_state import UpdateResearchStateTool
+from senpai_agent.schema_help import explaining_validation_errors
 from senpai_agent.training_assignment import TrainingAssignmentGuard
 from senpai_agent.training import (
     KubernetesResourceRef,
@@ -53,6 +61,7 @@ from senpai_agent.training import (
     TrainingSpec,
     TrainingState,
     TrainingSupervisor,
+    log_stall_seconds,
     target_python_environment,
 )
 
@@ -62,8 +71,12 @@ if TYPE_CHECKING:
 
 class TrainingRuntime(Protocol):
     workspace: Path
+    # Set when a run needs the student's attention; the controller waits on it.
+    wake: threading.Event
 
-    def run_training(self, spec: TrainingSpec) -> TrainingResult: ...
+    def run_training(
+        self, spec: TrainingSpec, *, worktree: WorktreeSnapshot | None = None
+    ) -> TrainingResult: ...
 
     def get_training_status(self, training_id: str) -> TrainingResult: ...
 
@@ -212,6 +225,7 @@ def training_runtime(
             supervisor = TrainingSupervisor(
                 workspace=workspace,
                 state_dir=key,
+                log_stall_seconds=log_stall_seconds(),
             )
         runtime = (supervisor, MonitorStore(key / "monitors.sqlite3"))
         _TRAINING_RUNTIMES[key] = runtime
@@ -234,10 +248,31 @@ class RunTrainingAction(Action):
     )
 
 
+# How long one get_training_status call may wait for a running run. Foreground
+# terminal calls return within the same ten minutes.
+MAX_STATUS_WAIT_SECONDS = 600
+# A repeat status call on a run checked this recently waits out the remainder,
+# so a status loop cannot spin faster than once a minute.
+STATUS_REPEAT_SECONDS = 60
+_STATUS_POLL_SECONDS = 1.0
+
+
 class GetTrainingStatusAction(Action):
     training_id: str = Field(
         min_length=1,
         description="Training ID returned by run_training.",
+    )
+    wait_seconds: int = Field(
+        default=0,
+        ge=0,
+        le=MAX_STATUS_WAIT_SECONDS,
+        description=(
+            "Seconds to wait inside this call for the run to reach a terminal "
+            "state before returning its record; 0 returns the latest record at "
+            "once. Finishing the turn is the fast path: Senpai resumes this "
+            "conversation as soon as the run ends or, for a run in this pod, its "
+            "log stalls."
+        ),
     )
 
 
@@ -313,6 +348,10 @@ class MonitorTrainingObservation(Observation):
         ]
 
 
+# Result fields copied from the run's output, which may carry registered secrets.
+_TRAINING_OUTPUT_FIELDS = ("error_tail", "kubernetes_diagnostics", "last_log_line")
+
+
 class TrainingResultObservation(Observation):
     training_id: str
     state: TrainingState
@@ -320,10 +359,13 @@ class TrainingResultObservation(Observation):
     process_group_id: int | None = None
     process_start_time: float | None = None
     exit_code: int | None = None
+    expected_exit_codes: tuple[int, ...] = (0,)
     elapsed_seconds: float
     log_path: str
     wandb_run_ids: tuple[str, ...] = ()
     error_tail: str = ""
+    log_stalled_since: float | None = None
+    last_log_line: str = ""
     started_at: float | None = None
     deadline_at: float | None = None
     kubernetes_spec: KubernetesTrainingSpec | None = None
@@ -334,6 +376,11 @@ class TrainingResultObservation(Observation):
     kubernetes_pod_receipt: dict | None = None
     source_snapshot: str | None = None
     source_commit: str | None = None
+    # Set on a running record: how long the call waited and what to do next.
+    status_note: str = ""
+    worktree_snapshot: str | None = None
+    untracked_paths: tuple[str, ...] = ()
+    untracked_count: int = 0
 
     @classmethod
     def from_result(
@@ -342,7 +389,7 @@ class TrainingResultObservation(Observation):
         conversation: LocalConversation | None,
     ) -> Self:
         observation = cls.model_validate(result.model_dump())
-        if not observation.error_tail and not observation.kubernetes_diagnostics:
+        if not any(getattr(observation, field) for field in _TRAINING_OUTPUT_FIELDS):
             return observation
 
         state = getattr(conversation, "state", None)
@@ -354,7 +401,7 @@ class TrainingResultObservation(Observation):
         return observation.model_copy(
             update={
                 field: secret_registry.mask_secrets_in_output(getattr(observation, field))
-                for field in ("error_tail", "kubernetes_diagnostics")
+                for field in _TRAINING_OUTPUT_FIELDS
             }
         )
 
@@ -369,6 +416,34 @@ class TrainingResultObservation(Observation):
             "log_path": self.log_path,
             "wandb_run_ids": self.wandb_run_ids,
         }
+        if self.expected_exit_codes != (0,):
+            result["expected_exit_codes"] = self.expected_exit_codes
+        if self.log_stalled_since is not None:
+            result["log_stalled_since"] = self.log_stalled_since
+        if self.last_log_line:
+            result["last_log_line"] = self.last_log_line
+        if self.status_note:
+            result["status_note"] = self.status_note
+        if self.source_commit is not None:
+            result["source_commit"] = self.source_commit
+        if self.untracked_paths:
+            result["untracked_paths"] = self.untracked_paths
+            result["untracked_count"] = self.untracked_count
+            result["worktree_snapshot"] = self.worktree_snapshot
+            if self.kubernetes_spec is not None:
+                ran = (
+                    "The worker ran from source_commit without them; if the run "
+                    "depended on one, commit it and launch again."
+                )
+            else:
+                ran = (
+                    "They are not in source_commit; commit any file the result "
+                    "depends on before submitting."
+                )
+            result["worktree_note"] = (
+                f"Untracked files were present at launch. {ran} Inspect what the "
+                f"worktree held with `git show --stat {self.worktree_snapshot}`."
+            )
         if self.kubernetes_resource is not None:
             result["kubernetes_resource"] = self.kubernetes_resource.model_dump()
         if self.kubernetes_released is not None:
@@ -406,11 +481,15 @@ class _RunTrainingExecutor(ToolExecutor[RunTrainingAction, TrainingResultObserva
     ) -> TrainingResultObservation:
         if conversation is None:
             raise ValueError("run_training requires its student conversation")
-        require_clean_training_worktree(self.training.workspace)
+        # Modified tracked files refuse the launch before anything else is
+        # checked; untracked lane output is named in the record and stored in a
+        # snapshot commit beside HEAD once the conversation may launch.
+        require_tracked_changes_committed(self.training.workspace)
+        self.assignment_guard.require_current(conversation.id)
+        worktree = snapshot_training_worktree(self.training.workspace)
         with self._lock:
             interrupt_generation = self._interrupt_generation
-        self.assignment_guard.require_current(conversation.id)
-        result = self.training.run_training(action.spec)
+        result = self.training.run_training(action.spec, worktree=worktree)
         with self._lock:
             self._in_flight.add(result.training_id)
             interrupted = interrupt_generation != self._interrupt_generation
@@ -442,18 +521,112 @@ class _RunTrainingExecutor(ToolExecutor[RunTrainingAction, TrainingResultObserva
 class _GetTrainingStatusExecutor(
     ToolExecutor[GetTrainingStatusAction, TrainingResultObservation]
 ):
-    def __init__(self, training: TrainingRuntime):
+    def __init__(
+        self,
+        training: TrainingRuntime,
+        monitor_store: MonitorStore | None = None,
+    ):
         self.training = training
+        self.monitor_store = monitor_store
+        self._changed = threading.Condition()
+        self._interrupt_generation = 0
+        # When each still-running run was last reported, for pacing repeats.
+        self._reported_running: dict[str, float] = {}
 
     def __call__(
         self,
         action: GetTrainingStatusAction,
         conversation: LocalConversation | None = None,
     ) -> TrainingResultObservation:
-        return TrainingResultObservation.from_result(
-            self.training.get_training_status(action.training_id),
-            conversation,
+        started = time.monotonic()
+        deadline = started + action.wait_seconds
+        with self._changed:
+            generation = self._interrupt_generation
+            reported = self._reported_running.get(action.training_id)
+        # A repeat check on a run reported running within the last minute waits
+        # out that minute whatever wait_seconds says, so a short wait in a loop
+        # cannot check faster than once a minute.
+        paced = reported is not None and reported + STATUS_REPEAT_SECONDS > deadline
+        if paced:
+            deadline = reported + STATUS_REPEAT_SECONDS
+        result = self.training.get_training_status(action.training_id)
+        stalled_at_start = result.log_stalled_since
+        interrupted = False
+        # The wait ends with the run, with a change in its log-stall state, at
+        # the deadline, or when the conversation is interrupted.
+        while (
+            result.state is TrainingState.RUNNING
+            and result.log_stalled_since == stalled_at_start
+            and (remaining := deadline - time.monotonic()) > 0
+        ):
+            with self._changed:
+                interrupted = self._changed.wait_for(
+                    lambda: self._interrupt_generation != generation,
+                    timeout=min(_STATUS_POLL_SECONDS, remaining),
+                )
+            if interrupted:
+                break
+            result = self.training.get_training_status(action.training_id)
+        running = result.state is TrainingState.RUNNING
+        with self._changed:
+            if running:
+                self._reported_running[action.training_id] = time.monotonic()
+            else:
+                self._reported_running.pop(action.training_id, None)
+            interrupted = interrupted or self._interrupt_generation != generation
+        if (
+            not running
+            and not interrupted
+            and self.monitor_store is not None
+            and conversation is not None
+        ):
+            self.monitor_store.complete(
+                action.training_id,
+                state=result.state,
+                exit_code=result.exit_code,
+                delivered_to=conversation.id,
+            )
+        observation = TrainingResultObservation.from_result(result, conversation)
+        if running:
+            stalled = (
+                result.log_stalled_since is not None
+                and result.log_stalled_since != stalled_at_start
+            )
+            observation = observation.model_copy(
+                update={
+                    "status_note": _running_status_note(
+                        time.monotonic() - started, paced=paced, stalled=stalled
+                    )
+                }
+            )
+        return observation
+
+    def interrupt(self) -> None:
+        with self._changed:
+            self._interrupt_generation += 1
+            self._changed.notify_all()
+
+
+def _running_status_note(waited: float, *, paced: bool, stalled: bool) -> str:
+    note = f"Still running after {waited:.0f} s." if waited >= 1 else "Still running."
+    if stalled:
+        note += (
+            " Its log stopped growing during the wait; see log_stalled_since "
+            "and last_log_line."
         )
+    note += (
+        " Senpai resumes this conversation as soon as the run ends or, for a run "
+        "in this pod, its log stalls, so finish the turn instead of calling again. "
+        "To wait inside this turn, call get_training_status with wait_seconds "
+        f"(up to {MAX_STATUS_WAIT_SECONDS})."
+    )
+    if paced:
+        note = (
+            "This repeat call waited because the same run was reported running "
+            f"less than {STATUS_REPEAT_SECONDS} s ago; it returns the latest "
+            "record. " + note
+        )
+    return note
 
 
 class _CancelTrainingExecutor(
@@ -482,7 +655,10 @@ class _CancelTrainingExecutor(
                 "the training monitor remains active"
             )
         self.store.complete(
-            action.training_id, state=result.state, exit_code=result.exit_code, notify=False
+            action.training_id,
+            state=result.state,
+            exit_code=result.exit_code,
+            delivered_to=conversation.id,
         )
         return TrainingResultObservation.from_result(result, conversation)
 
@@ -500,9 +676,19 @@ class RunTrainingTool(ToolDefinition[RunTrainingAction, TrainingResultObservatio
                 description=(
                     "Start one supervised training process without blocking and "
                     "automatically monitor its terminal state for this conversation. "
+                    "Tracked files must be committed; untracked files such as results "
+                    "or scratch scripts (ignored paths excepted) are allowed, named in "
+                    "the result and stored in a worktree snapshot commit beside HEAD. "
+                    "A remote worker runs from HEAD without them. "
+                    "spec.expected_exit_codes declares the exit codes that complete "
+                    "the run as designed, such as [0, 3] for a gate that exits 3 on a "
+                    "failed check; other codes record the run as failed. It applies "
+                    "to runs supervised in this pod; a remote launch refuses it, so "
+                    "wrap such a command to exit 0 on its designed code. "
                     "Only the current assignment revision conversation may launch. "
                     "Use monitor_training only to add metric gates or staleness "
-                    "policy; use get_training_status for a bounded immediate check."
+                    "policy; use get_training_status for a bounded check or, with "
+                    "wait_seconds, a bounded wait for the run to end."
                 ),
                 action_type=RunTrainingAction,
                 observation_type=TrainingResultObservation,
@@ -525,11 +711,18 @@ class GetTrainingStatusTool(
     def create(
         cls,
         training: TrainingRuntime,
+        monitor_store: MonitorStore | None = None,
     ) -> Sequence[Self]:
         return [
             cls(
                 description=(
-                    "Read the latest persisted result for one supervised training ID."
+                    "Read the latest persisted record of one supervised training run. "
+                    f"With wait_seconds (up to {MAX_STATUS_WAIT_SECONDS}), wait inside "
+                    "this call until the run reaches a terminal state or, for a run in "
+                    "this pod, its log stalls, then return the record. Finishing the "
+                    "turn is the fast path: Senpai resumes this conversation on the "
+                    "same events. A repeat call on a run reported running less than "
+                    f"{STATUS_REPEAT_SECONDS} s ago waits out the remainder."
                 ),
                 action_type=GetTrainingStatusAction,
                 observation_type=TrainingResultObservation,
@@ -540,7 +733,7 @@ class GetTrainingStatusTool(
                     idempotentHint=True,
                     openWorldHint=False,
                 ),
-                executor=_GetTrainingStatusExecutor(training),
+                executor=_GetTrainingStatusExecutor(training, monitor_store),
             )
         ]
 
@@ -679,7 +872,10 @@ class TrainingToolSet(ToolDefinition[RunTrainingAction, TrainingResultObservatio
                     os.environ.get("STUDENT_NAME", ""),
                 ),
             ),
-            *GetTrainingStatusTool.create(training=training),
+            *GetTrainingStatusTool.create(
+                training=training,
+                monitor_store=monitor_store,
+            ),
             *CancelTrainingTool.create(
                 training=training,
                 monitor_store=monitor_store,
@@ -752,12 +948,14 @@ class SenpaiTerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
         *,
         role: str,
         workspace: Path,
+        child: bool = False,
         foreground_timeout_seconds: int = 600,
     ):
         if foreground_timeout_seconds <= 0:
             raise ValueError("terminal foreground timeout must be positive")
         self.delegate = delegate
         self.role = role
+        self.child = child
         self.workspace = Path(workspace)
         self.foreground_timeout_seconds = foreground_timeout_seconds
 
@@ -777,6 +975,7 @@ class SenpaiTerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
                 action.command,
                 self.role,
                 self.workspace,
+                child=self.child,
             )
             if not decision.allowed:
                 reason = decision.reason or "No policy reason was provided."
@@ -823,6 +1022,7 @@ class SenpaiTerminalTool(ToolDefinition[TerminalAction, TerminalObservation]):
         conv_state: object,
         *,
         role: str | None = None,
+        child: bool = False,
     ) -> Sequence[ToolDefinition]:
         role = role or os.environ.get("SENPAI_ROLE")
         if role not in {"advisor", "student"}:
@@ -856,6 +1056,7 @@ class SenpaiTerminalTool(ToolDefinition[TerminalAction, TerminalObservation]):
                     native.executor,
                     role=role,
                     workspace=Path(conv_state.workspace.working_dir),
+                    child=child,
                     foreground_timeout_seconds=foreground_timeout,
                 )
             )
@@ -871,17 +1072,29 @@ def register_senpai_tools() -> None:
     global _TOOLS_REGISTERED
     if _TOOLS_REGISTERED:
         return
-    register_tool("senpai_training", TrainingToolSet)
-    register_tool("get_cluster_capacity", ClusterCapacityTool)
-    register_tool("senpai_github", GitHubWorkflowToolSet)
-    register_tool("spawn_agents", SpawnAgentsTool)
-    register_tool("await_agents", AwaitAgentsTool)
-    register_tool("agent_status", AgentStatusTool)
-    register_tool("cancel_agents", CancelAgentsTool)
-    register_tool("delegate_agent", DelegateAgentTool)
-    register_tool("browser_tool_set", LoadBrowserTool)
-    register_tool("load_browser", LoadBrowserTool)
-    register_tool("task_tracker", SenpaiTaskTrackerTool)
-    register_tool("senpai_terminal", SenpaiTerminalTool)
-    register_tool("senpai_exa", ExaSearchTool)
+    # Every tool explains a call that fails validation with the failing field,
+    # its schema and a valid example; the SDK's file editor is re-registered
+    # under its own name so the same holds for it. The SDK registers the
+    # editor when openhands.tools.file_editor is imported, which this module's
+    # top-level FileEditorTool import guarantees happens first, so the
+    # explaining class is the one the registry resolves.
+    registrations = (
+        ("senpai_training", TrainingToolSet),
+        ("get_cluster_capacity", ClusterCapacityTool),
+        ("update_research_state", UpdateResearchStateTool),
+        ("senpai_github", GitHubWorkflowToolSet),
+        ("spawn_agents", SpawnAgentsTool),
+        ("await_agents", AwaitAgentsTool),
+        ("agent_status", AgentStatusTool),
+        ("cancel_agents", CancelAgentsTool),
+        ("delegate_agent", DelegateAgentTool),
+        ("browser_tool_set", LoadBrowserTool),
+        ("load_browser", LoadBrowserTool),
+        ("task_tracker", SenpaiTaskTrackerTool),
+        ("senpai_terminal", SenpaiTerminalTool),
+        ("senpai_exa", ExaSearchTool),
+        (FileEditorTool.name, FileEditorTool),
+    )
+    for name, tool_class in registrations:
+        register_tool(name, explaining_validation_errors(tool_class))
     _TOOLS_REGISTERED = True

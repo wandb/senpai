@@ -155,6 +155,35 @@ def test_main_agent_context_appends_program_after_harness_and_role():
     assert context.load_project_skills is False
 
 
+def test_student_charter_requires_pasted_identifiers_and_labelled_derived_numbers():
+    instructions = (ROOT / "system_instructions" / "STUDENT.md").read_text()
+    assert "## Report and submit" in instructions and "## Writing style" in instructions
+    report = instructions.split("## Report and submit", 1)[1].split("## Writing style", 1)[0]
+
+    # One copy rule, stated once, covering every identifier class.
+    assert report.count("never from memory") == 1
+    assert "Copy every W&B run id, commit SHA, digest, training id, job id and run state" in report
+    assert "A prefix of a printed value is fine; a retyped one is not." in report
+    assert "A condensation summary is not tool output" in report
+    assert "run the command or tool that prints it, or cite it by URL" in report
+    assert "Label any number you computed yourself as derived and show the arithmetic" in report
+    assert "`derived:" in report and "baseline" in report and "candidate" in report
+    assert "precision the tool printed and no more" in report
+
+
+def test_advisor_charter_requires_pasted_identifiers_where_runs_are_cited():
+    instructions = (ROOT / "system_instructions" / "ADVISOR.md").read_text()
+    assert "## Experiment evidence links" in instructions and "## Priorities" in instructions
+    evidence = instructions.split("## Experiment evidence links", 1)[1].split("## Priorities", 1)[0]
+
+    # The student's copy rule, stated once, beside the run-link rule it extends.
+    assert instructions.count("never from memory") == 1
+    assert "Copy every W&B run id, commit SHA, PR number, digest and run state" in evidence
+    assert "never from memory" in evidence
+    assert "a prefix of a printed value is fine, a retyped one is not" in evidence
+    assert "include the run id next to the link" in evidence
+
+
 def test_student_charter_requires_typed_workflow_and_training_tools():
     instructions = (ROOT / "system_instructions" / "STUDENT.md").read_text()
     submission_skill = (
@@ -302,7 +331,7 @@ def test_resolved_config_separates_runtime_credentials_from_conversation_secrets
     assert config.timeout_seconds == 7200
     assert config.llm_timeout_seconds == 5400
     assert config.llm_num_retries == 5
-    assert config.compaction_trigger_tokens == 200_000
+    assert config.compaction_trigger_tokens == 600_000
 
     delegated = runner.delegation_config(config)
     assert delegated.smart_api_key == "anthropic-key"
@@ -467,7 +496,7 @@ def test_compaction_trigger_tokens_are_explicit_and_configurable(tmp_path):
         runtime_env(tmp_path),
     )
 
-    assert default.compaction_trigger_tokens == 200_000
+    assert default.compaction_trigger_tokens == 600_000
     assert configured.compaction_trigger_tokens == 180_000
 
 
@@ -484,6 +513,93 @@ def test_compaction_trigger_tokens_reject_invalid_environment_values(
     env["SENPAI_COMPACTION_TRIGGER_TOKENS"] = value
 
     with pytest.raises(RuntimeError, match=message):
+        resolve_config(parse_runner_args(["--max-turns", "1"]), env)
+
+
+def test_compaction_trigger_events_are_explicit_and_configurable(tmp_path):
+    default = resolve_config(
+        parse_runner_args(["--max-turns", "1"]),
+        runtime_env(tmp_path),
+    )
+    from_option = resolve_config(
+        parse_runner_args(
+            ["--max-turns", "1", "--compaction-trigger-events", "600"]
+        ),
+        runtime_env(tmp_path),
+    )
+    env = runtime_env(tmp_path)
+    env["SENPAI_COMPACTION_TRIGGER_EVENTS"] = "300"
+    from_env = resolve_config(parse_runner_args(["--max-turns", "1"]), env)
+
+    assert default.compaction_trigger_events == 400
+    assert from_option.compaction_trigger_events == 600
+    assert from_env.compaction_trigger_events == 300
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [("eighty", "must be an integer"), ("11", "at least 12")],
+)
+def test_compaction_trigger_events_reject_invalid_environment_values(
+    tmp_path,
+    value,
+    message,
+):
+    env = runtime_env(tmp_path)
+    env["SENPAI_COMPACTION_TRIGGER_EVENTS"] = value
+
+    with pytest.raises(RuntimeError, match=message):
+        resolve_config(parse_runner_args(["--max-turns", "1"]), env)
+
+
+def test_child_compaction_triggers_default_to_the_conversation_trigger(tmp_path):
+    env = runtime_env(tmp_path)
+    env["SENPAI_COMPACTION_TRIGGER_TOKENS"] = "800000"
+    env["SENPAI_COMPACTION_TRIGGER_EVENTS"] = "500"
+
+    config = resolve_config(parse_runner_args(["--max-turns", "1"]), env)
+
+    assert config.child_compaction_trigger_tokens == 800_000
+    assert config.child_compaction_trigger_events == 500
+
+
+def test_children_supervisor_and_reviewer_use_the_child_compaction_trigger(tmp_path):
+    env = runtime_env(tmp_path)
+    env["SENPAI_COMPACTION_TRIGGER_TOKENS"] = "800000"
+    env["SENPAI_COMPACTION_TRIGGER_EVENTS"] = "500"
+    env["SENPAI_CHILD_COMPACTION_TRIGGER_TOKENS"] = "160000"
+    env["SENPAI_CHILD_COMPACTION_TRIGGER_EVENTS"] = "300"
+
+    config = resolve_config(parse_runner_args(["--max-turns", "1"]), env)
+    delegated = runner.delegation_config(config)
+    supervisor = runner.supervisor_config(config)
+
+    assert config.compaction_trigger_tokens == 800_000
+    assert config.compaction_trigger_events == 500
+    assert delegated.compaction_trigger_tokens == 160_000
+    assert delegated.compaction_trigger_events == 300
+    assert supervisor.compaction_trigger_tokens == 160_000
+    assert supervisor.compaction_trigger_events == 300
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("SENPAI_CHILD_COMPACTION_TRIGGER_TOKENS", "lots", "an integer"),
+        ("SENPAI_CHILD_COMPACTION_TRIGGER_TOKENS", "49999", "at least 50000"),
+        ("SENPAI_CHILD_COMPACTION_TRIGGER_EVENTS", "11", "at least 12"),
+    ],
+)
+def test_child_compaction_triggers_reject_invalid_environment_values(
+    tmp_path,
+    key,
+    value,
+    message,
+):
+    env = runtime_env(tmp_path)
+    env[key] = value
+
+    with pytest.raises(RuntimeError, match=f"{key} must be {message}"):
         resolve_config(parse_runner_args(["--max-turns", "1"]), env)
 
 
@@ -582,6 +698,84 @@ def test_wandb_gateway_configuration_is_explicit_and_uses_max_glm_reasoning(
     assert config.smart_reasoning_effort == "max"
     assert config.fast_reasoning_effort == "max"
     assert config.frontier_reasoning_effort == "max"
+
+
+CUSTOM_OPENAI_MODEL = "custom_openai/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+
+
+def custom_openai_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
+    env = runtime_env(tmp_path)
+    env.update(
+        {
+            "CUSTOM_OPENAI_API_KEY": "endpoint-key",
+            "SENPAI_CUSTOM_OPENAI_BASE_URL": "https://inference.example.test/v1/",
+            "SENPAI_CUSTOM_OPENAI_CONTEXT_TOKENS": "100000",
+            "SENPAI_CUSTOM_OPENAI_MAX_OUTPUT_TOKENS": "32768",
+            "SENPAI_CUSTOM_OPENAI_CANONICAL_MODEL": "deepseek/deepseek-v4.1-flash",
+            "SENPAI_OPENHANDS_MODEL": CUSTOM_OPENAI_MODEL,
+            "SENPAI_OPENHANDS_REASONING_EFFORT": "xhigh",
+            "SENPAI_OPENHANDS_SMART_MODEL": CUSTOM_OPENAI_MODEL,
+            "SENPAI_OPENHANDS_SMART_REASONING_EFFORT": "xhigh",
+            "SENPAI_OPENHANDS_FAST_MODEL": CUSTOM_OPENAI_MODEL,
+            "SENPAI_OPENHANDS_FAST_REASONING_EFFORT": "low",
+            **overrides,
+        }
+    )
+    return env
+
+
+def test_custom_openai_profiles_share_one_configured_endpoint(tmp_path: Path):
+    config = resolve_config(
+        parse_runner_args(["--max-turns", "1"]),
+        custom_openai_env(tmp_path),
+    )
+
+    assert config.custom_openai == runner.CustomOpenAIEndpoint(
+        base_url="https://inference.example.test/v1",
+        context_tokens=100_000,
+        max_output_tokens=32_768,
+        canonical_model="deepseek/deepseek-v4.1-flash",
+    )
+    assert config.api_key_env == "CUSTOM_OPENAI_API_KEY"
+    assert config.smart_api_key_env == config.fast_api_key_env == config.api_key_env
+    assert config.api_key.get_secret_value() == "endpoint-key"
+    assert (config.reasoning_effort, config.fast_reasoning_effort) == ("xhigh", "low")
+    assert config.frontier_model == "anthropic/claude-opus-5-5"
+    assert config.frontier_api_key_env == "ANTHROPIC_API_KEY"
+
+
+def test_custom_openai_endpoint_is_unset_for_other_providers(tmp_path: Path):
+    config = resolve_config(
+        parse_runner_args(["--max-turns", "1"]),
+        runtime_env(tmp_path),
+    )
+
+    assert config.custom_openai is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"SENPAI_CUSTOM_OPENAI_BASE_URL": ""}, "must be an http"),
+        ({"SENPAI_CUSTOM_OPENAI_BASE_URL": "inference.example.test/v1"}, "must be an http"),
+        ({"SENPAI_CUSTOM_OPENAI_CONTEXT_TOKENS": ""}, "must be integers"),
+        ({"SENPAI_CUSTOM_OPENAI_MAX_OUTPUT_TOKENS": "100000"}, "by at least 16384"),
+        (
+            {"SENPAI_OPENHANDS_FAST_MODEL": "custom_openai/Qwen/Qwen3-Coder"},
+            "share one served model",
+        ),
+    ],
+)
+def test_custom_openai_endpoint_settings_fail_clearly(
+    tmp_path: Path,
+    overrides: dict[str, str],
+    message: str,
+):
+    with pytest.raises(RuntimeError, match=message):
+        resolve_config(
+            parse_runner_args(["--max-turns", "1"]),
+            custom_openai_env(tmp_path, **overrides),
+        )
 
 
 def test_fast_model_inherits_an_openai_main_profile(tmp_path: Path):

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -198,3 +198,66 @@ def test_existing_monitor_notifications_keep_their_rendered_bytes(tmp_path: Path
     with MonitorStore(path) as store:
         assert store.pending_events() == ()
         assert store.spec(spec.training_id).policy_revision == 2
+
+
+def test_changing_stale_timeout_keeps_the_delivered_alert_while_other_training_runs(
+    tmp_path: Path,
+):
+    owner = uuid4()
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    spec = TrainingMonitorSpec(
+        training_id="first",
+        conversation_id=owner,
+        metric="loss",
+        registered_at=start,
+        stale_after_seconds=1800,
+    )
+    live = TrainingMonitorSpec(training_id="other", conversation_id=owner)
+    observed = MetricSample(value=1, observed_at=start)
+    training = SimpleNamespace(
+        get_training_status=lambda run: TrainingResult(
+            training_id=run,
+            state=TrainingState.RUNNING,
+            elapsed_seconds=1,
+            exit_code=None,
+            log_path="train.log",
+            wandb_run_ids=(run,),
+        )
+    )
+    metrics = SimpleNamespace(latest=lambda *_: observed)
+    path = tmp_path / "monitors.sqlite3"
+    inbox = PersistentInbox(tmp_path / "inbox.sqlite3")
+    with MonitorStore(path) as store:
+        store.register(spec)
+        store.register(live)
+        engine = TrainingMonitorEngine(store, training, metrics)
+        engine.poll(start + timedelta(minutes=30))
+        (alert,) = store.pending_events()
+        assert "1800 seconds" in alert.to_prompt()
+        assert inbox.enqueue(owner, alert.dedupe_key, alert.to_prompt())
+        turn = inbox.next_turn(owner, "review")
+        for message in turn.messages:
+            inbox.record_delivered(message.delivery_id, message.body)
+        store.register(spec.model_copy(update={"stale_after_seconds": 600}))
+
+    with MonitorStore(path) as store:
+        engine = TrainingMonitorEngine(store, training, metrics)
+        assert engine.poll(start + timedelta(minutes=35)) == ()
+        (replayed,) = store.pending_events()
+        assert replayed == alert
+        assert not inbox.enqueue(owner, replayed.dedupe_key, replayed.to_prompt())
+        assert inbox.conflicts() == ()
+        store.complete(spec.training_id, state=TrainingState.FAILED, exit_code=2)
+        (failure,) = store.pending_signals()
+        assert failure.hard_failure and failure.training_id == spec.training_id
+        inbox.record_processed(turn.turn_id)
+        MonitorMailbox(engine, store).acknowledge(turn.acknowledgement_keys)
+        inbox.acknowledge(turn.turn_id)
+
+    with MonitorStore(path) as store:
+        mailbox = MonitorMailbox(TrainingMonitorEngine(store, training, metrics), store)
+        (event,) = mailbox.poll()
+        assert event.dedupe_key == failure.dedupe_key
+        assert inbox.enqueue(owner, event.dedupe_key, event.to_prompt())
+        assert store.active() == [live]
+        assert inbox.conflicts() == ()

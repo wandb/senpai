@@ -6,9 +6,11 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
+import senpai_agent.git_transport as git_transport
 import senpai_agent.git_workflow as git_workflow
 from senpai_agent.git_transport import (
     GIT_EXECUTABLE,
+    fetch_refs,
     git_process_env,
     isolated_bare_repository,
     run_git,
@@ -16,9 +18,9 @@ from senpai_agent.git_transport import (
 from senpai_agent.git_workflow import (
     GitWorkflowPreconditionError,
     push_assignment_branch,
-    require_clean_training_worktree,
     require_commit_contains_base,
 )
+from senpai_agent.worktree_snapshot import require_tracked_changes_committed
 
 from git_workflow_support import commit_file, detached_commit, git, repository
 
@@ -74,6 +76,56 @@ def test_git_trusts_only_its_resolved_workspace_when_mount_owner_differs(
             staging, "rev-parse", "--is-bare-repository",
             extra_env=ownership_check,
         ) == "true"
+
+
+def test_git_timeout_is_a_precondition_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    def stalled(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr("senpai_agent.git_transport.subprocess.run", stalled)
+
+    with pytest.raises(GitWorkflowPreconditionError, match="timed out after 300 s"):
+        run_git(tmp_path, "fetch", "origin", timeout=300)
+
+
+def test_authenticated_fetch_hops_share_one_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    clock = [1000.0]
+    fetch_timeouts = []
+    real_run = subprocess.run
+
+    def slow_fetch(command, **kwargs):
+        if "fetch" not in command:
+            return real_run(command, **kwargs)
+        fetch_timeouts.append(kwargs["timeout"])
+        clock[0] += 200
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(git_transport.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr("senpai_agent.git_transport.subprocess.run", slow_fetch)
+
+    fetch_refs(
+        tmp_path,
+        remote="https://github.com/acme/widgets.git",
+        refs=(("refs/heads/main", "refs/senpai/main"),),
+        token=SecretStr("typed-token"),
+        timeout=300,
+    )
+
+    assert fetch_timeouts == [300, 100]
+
+
+def test_git_rejects_a_token_beside_a_complete_environment(tmp_path: Path):
+    with pytest.raises(ValueError, match="not both"):
+        run_git(
+            tmp_path,
+            "status",
+            token=SecretStr("typed-token"),
+            environment=git_process_env(None),
+        )
 
 
 def test_result_commit_must_contain_its_assigned_research_base(tmp_path: Path):
@@ -598,6 +650,42 @@ def test_credentialed_push_does_not_run_checkout_status_helpers(tmp_path: Path):
     assert not filter_marker.exists()
 
 
+def test_credentialed_push_runs_no_git_inside_the_checkout_with_the_header(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    workspace, remote, previous_sha = repository(tmp_path)
+    candidate_sha = commit_file(workspace, "model.py", "baseline = 2\n", "candidate")
+    trace = tmp_path / "authenticated-git.trace"
+    real_run = subprocess.run
+
+    def traced_run(command, **kwargs):
+        if any("Authorization:" in value for value in kwargs["env"].values()):
+            kwargs["env"] = {**kwargs["env"], "GIT_TRACE": str(trace)}
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr("senpai_agent.git_transport.subprocess.run", traced_run)
+
+    pushed = push_assignment_branch(
+        workspace,
+        branch="experiment-7",
+        expected_remote_sha=previous_sha,
+        expected_local_sha=candidate_sha,
+        authenticated_remote=remote.resolve().as_uri(),
+        token=SecretStr("typed-write-token"),
+    )
+
+    assert pushed.head_sha == candidate_sha
+    # Staging borrows the checkout's objects; listing its refs as alternates
+    # would start Git in the checkout, reading its config, under the header.
+    checkout_git_dir = str((workspace / ".git").resolve())
+    assert not [
+        line
+        for line in trace.read_text().splitlines()
+        if checkout_git_dir in line and "for-each-ref" in line
+    ]
+
+
 def test_push_from_a_shallow_checkout_keeps_the_history_boundary(tmp_path: Path):
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
@@ -646,5 +734,7 @@ def test_clean_worktree_check_ignores_a_lying_fsmonitor_hook(tmp_path: Path):
     git(workspace, "status", "--porcelain")
     (workspace / "model.py").write_text("baseline = 2\n")
 
-    with pytest.raises(GitWorkflowPreconditionError, match="clean before training"):
-        require_clean_training_worktree(workspace)
+    with pytest.raises(
+        GitWorkflowPreconditionError, match="uncommitted changes to tracked files"
+    ):
+        require_tracked_changes_committed(workspace)
