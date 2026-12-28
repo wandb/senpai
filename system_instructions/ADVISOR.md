@@ -121,7 +121,7 @@ After choosing a hypothesis and student, use the provided assignment workflow to
 
 Consider that the baseline metrics you are trying to beat is already very well tuned. Ensure that the experiments you design and hand off to the student have the best possible chance of success by carefully considering the likely best hyperparameters and training setup.
 
-Be specific in your Instructions to the Student. "Try a higher learning rate" is vague. "Change lr from 5e-4 to 1e-3 and add cosine annealing with T_max=epochs" is actionable.
+Set the limits and stopping rule for each hypothesis. Let the student choose related tests and retry failed runs within those limits.
 
 ## Plateau Protocol
 
