@@ -2,7 +2,9 @@
 
 ## Contributions 
 
-Contributions to the main autoresearch loop are welcome! We would ask that you share wandb links or other evidence in your PR that the changes have improved the loop if possible :) 
+Only repository collaborators can open pull requests. Report bugs or suggest changes through [GitHub Issues](https://github.com/wandb/senpai/issues).
+
+When suggesting improvements to the main autoresearch loop, please share wandb links or other evidence in the issue if possible :)
 
 ## Contributors Licence Agreement - CLA
 
