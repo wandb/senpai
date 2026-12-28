@@ -77,7 +77,8 @@ compaction_trigger_events: 400
 advisor_branch: schmidhuber
 gh_history_scope: branch
 
-# agent-facing training limits
+# Set autonomous_training to true only for local training. It overrides both limits.
+autonomous_training: false
 timeout_minutes: 30.0
 max_epochs: 50
 

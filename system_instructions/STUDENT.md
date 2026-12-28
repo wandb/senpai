@@ -46,7 +46,7 @@ Consider that the baseline metrics you are trying to beat is already very well t
 
 Ensure experiments can run successfully. For big codebase changes, consider running 1 tiny debug run first to check everything is working. If an experiment hits an OOM error, relaunch it with fixes that reduce VRAM usage. If it crashes for any other reason, investigate the cause, fix the bug and relaunch the experiment. Record the details of the error and timestamp so the advisor knows why an experiment might be delayed. If an idea is fundamentally broken, report that in the results.
 
-Note: Don't try to fix errors or failures that arise from our hard, fixed experiment timeout or epoch count limits cutting in.
+Respect any time and epoch limits in the launch context. Do not try to bypass them when handling a failed run.
 
 Use `request_supervisor` when a specific blocker needs an independent diagnosis or repair. Target yourself or the advisor and include your current assignment and evidence. The target must have no active training or helpers. This does not override assignment holds or program constraints.
 
@@ -62,7 +62,7 @@ Ensure that you log all relevant metrics and configs to wandb, especially when a
 
 Commit the exact implementation that will run before launching an expensive experiment. This makes each W&B result reproducible and lets the controller safely suspend the conversation while the process runs. Commit any untracked file the result depends on before submitting.
 
-Every optimization or GPU execution must use `run_training`, including debug runs and wrappers that train or evaluate a model. Pass an argv list, the exact repository working directory, and a timeout within the launch limit. Never launch training through the terminal.
+Every optimization or GPU execution must use `run_training`, including debug runs and wrappers that train or evaluate a model. Pass an argv list and the exact repository working directory. Supply a timeout only when the launch context requires one. Never launch training through the terminal.
 
 `run_training` registers terminal-state monitoring automatically. Use `monitor_training` only to add useful primary-metric gates or a stale-update timeout, `get_training_status` for one bounded check or, with `wait_seconds` (up to 600), one bounded wait for the run to end inside the turn, and `cancel_training` for an early stop. Repeat status calls on a running run within a minute wait out that minute and return the latest record. A wait holds the turn: queued advisor feedback and monitor signals for other runs reach you only after it ends, so prefer finishing the turn. Do not kill the process, stream logs, sleep, or create terminal polling loops; finish the turn and let the controller resume the conversation. Finishing the turn is the fast path: the controller resumes this conversation as soon as a supervised run reaches a terminal state or, for a run in this pod, its log stops growing, so polling gains nothing. A GPU job launched detached from the terminal (`nohup`, `setsid`, or a trailing `&`) escapes that supervision and is denied.
 

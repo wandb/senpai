@@ -211,6 +211,7 @@ class Args:
     extra_instructions: str = (
         ""  # shared operator instructions: a .md file path or literal text
     )
+    autonomous_training: bool = False  # let local students choose duration and epochs
     timeout_minutes: float = 30.0  # wall-clock policy in the launch context
     training_log_stall_seconds: int = int(DEFAULT_LOG_STALL_SECONDS)  # seconds a local training log may stop growing before the student is told
     max_epochs: int = 50  # epoch policy in the launch context
@@ -532,6 +533,8 @@ def _student_tolerations(args: Args) -> list[dict]:
 
 
 def validate_timing_args(args: Args) -> None:
+    if args.autonomous_training and args.remote_training:
+        sys.exit("ERROR: --autonomous_training requires local single-node execution")
     if args.timeout_minutes <= 0:
         sys.exit("ERROR: --timeout_minutes must be positive")
     if args.max_epochs < 1:
@@ -695,6 +698,7 @@ def build_launch_context(
         backend=backend,
         nodes_per_student=args.nodes_per_student,
         gpus_per_student_node=args.gpus_per_student_node,
+        autonomous_training=args.autonomous_training,
         timeout_minutes=args.timeout_minutes,
         max_epochs=args.max_epochs,
         tag=tag,
@@ -915,8 +919,10 @@ def render_student(
             "SENPAI_EXECUTOR_IMAGE": args.executor_image,
             "SENPAI_TRAINING_IMAGE": args.training_image,
             "SENPAI_IMAGE_PULL_SECRETS": json.dumps(args.image_pull_secrets),
-            "SENPAI_MAX_TRAINING_TIMEOUT_SECONDS": str(
-                round(args.timeout_minutes * 60)
+            **(
+                {"SENPAI_AUTONOMOUS_TRAINING": "1"}
+                if args.autonomous_training
+                else {"SENPAI_MAX_TRAINING_TIMEOUT_SECONDS": str(round(args.timeout_minutes * 60))}
             ),
             "SENPAI_TRAINING_LOG_STALL_SECONDS": str(args.training_log_stall_seconds),
             "PVC_CLAIM_NAME": args.pvc_claim_name,

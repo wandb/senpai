@@ -334,3 +334,34 @@ def test_role_prompt_does_not_render_placeholders_introduced_by_values(tmp_path)
     )
 
     assert rendered == "GPUs: {{WANDB_PROJECT}}"
+
+
+@pytest.mark.parametrize("role", ["advisor", "student"])
+def test_autonomous_local_training_lets_the_team_choose_duration_and_epochs(role):
+    args = launch_args(autonomous_training=True)
+    launch.validate_args(args)
+    configmap, _, _ = render_role(role, args)
+    data = yaml.safe_load(configmap)["data"]
+    context = base64.b64decode(data[launch.LAUNCH_CONTEXT_ENV]).decode()
+
+    assert "advisor and students choose" in context
+    assert "No per-command timeout or fixed epoch ceiling" in context
+    assert "Omit spec.timeout_seconds" in context
+    assert "hard training limits" not in context
+    assert "Hard limits for each training run" not in context
+    assert "SENPAI_MAX_TRAINING_TIMEOUT_SECONDS" not in data
+    if role == "student":
+        assert data["SENPAI_AUTONOMOUS_TRAINING"] == "1"
+
+
+@pytest.mark.parametrize(
+    "remote", [{"nodes_per_student": 2}, {"training_image": f"example/worker:sha-{REVISION}"}]
+)
+def test_remote_workers_cannot_opt_out_of_training_deadlines(remote):
+    with pytest.raises(SystemExit, match="autonomous_training requires local"):
+        launch.validate_args(launch_args(autonomous_training=True, **remote))
+
+    configmap, _, _ = render_role("student", launch_args(timeout_minutes=20, **remote))
+    data = yaml.safe_load(configmap)["data"]
+    assert "SENPAI_AUTONOMOUS_TRAINING" not in data
+    assert data["SENPAI_MAX_TRAINING_TIMEOUT_SECONDS"] == "1200"

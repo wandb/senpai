@@ -193,12 +193,28 @@ class KubernetesResourceRef(BaseModel):
     gpus_per_node: int = Field(gt=0)
 
 
+# Each controller builds its tool schema once, using its launch policy.
+AUTONOMOUS_TRAINING = os.environ.get("SENPAI_AUTONOMOUS_TRAINING") == "1"
+if AUTONOMOUS_TRAINING and (
+    os.environ.get("SENPAI_TRAINING_IMAGE")
+    or int(os.environ.get("NODES_PER_STUDENT", "1")) != 1
+):
+    raise RuntimeError("Autonomous training requires local single-node execution")
+
+
 class TrainingSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     argv: tuple[str, ...] = Field(min_length=1)
     cwd: Path
-    timeout_seconds: int = Field(gt=0)
+    if AUTONOMOUS_TRAINING:
+        timeout_seconds: int | None = Field(
+            default=None,
+            gt=0,
+            description="Omit this field. This launch ignores legacy timeout values.",
+        )
+    else:
+        timeout_seconds: int = Field(gt=0)
     expected_exit_codes: tuple[int, ...] = Field(
         default=(0,),
         min_length=1,
@@ -275,7 +291,7 @@ class _ActiveTraining:
     process_group_id: int
     process_start_time: float
     started: float
-    timeout_seconds: int
+    deadline: float
     log_path: Path
     worktree: dict[str, object]
     expected_exit_codes: tuple[int, ...] = (0,)
@@ -378,6 +394,7 @@ class TrainingSupervisor:
         worktree_fields = worktree_record_fields(worktree)
         log_path = self.state_dir / f"{training_id}.log"
         started = time.monotonic()
+        deadline = math.inf if AUTONOMOUS_TRAINING else started + spec.timeout_seconds
         log_path.touch()
         environment = dict(os.environ)
         environment.pop("WANDB_SERVICE", None)
@@ -413,7 +430,7 @@ class TrainingSupervisor:
             process_group_id=process_group_id,
             process_start_time=process_start_time,
             started=started,
-            timeout_seconds=spec.timeout_seconds,
+            deadline=deadline,
             log_path=log_path,
             worktree=worktree_fields,
             expected_exit_codes=spec.expected_exit_codes,
@@ -506,7 +523,7 @@ class TrainingSupervisor:
         last_growth_epoch = time.time()
         error_tail = b""
         scan_overlap = b""
-        deadline = active.started + active.timeout_seconds
+        deadline = active.deadline
         terminate_at = max(
             active.started,
             deadline - self.terminate_grace_seconds,

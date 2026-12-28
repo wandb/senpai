@@ -242,8 +242,8 @@ def close_training_runtimes() -> None:
 class RunTrainingAction(Action):
     spec: TrainingSpec = Field(
         description=(
-            "Structured process argv, assignment-workspace directory, and hard "
-            "timeout. Do not pass a shell command string."
+            "Structured process argv and assignment-workspace directory. Follow the "
+            "launch policy for timeouts. Do not pass a shell command string."
         )
     )
 
