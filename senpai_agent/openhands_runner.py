@@ -71,6 +71,7 @@ from senpai_agent.weave_monitoring import (
 WEAVE_PROJECT = initialize_weave_monitoring()
 
 from openhands.sdk import LLM, Agent, AgentContext, LocalConversation, Tool
+from openhands.sdk.agent.agent import INIT_STATE_PREFIX_SCAN_WINDOW
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.conversation import ConversationExecutionStatus, ConversationState
@@ -79,6 +80,7 @@ from openhands.sdk.event import (
     MessageEvent,
     ObservationEvent,
     ResponsesCompactionEvent,
+    SystemPromptEvent,
 )
 from openhands.sdk.event.condenser import Condensation
 from openhands.sdk.llm import Message, TextContent
@@ -98,7 +100,7 @@ from openhands.tools.preset.default import (
     register_default_tools,
 )
 from opentelemetry import trace
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, SecretStr, ValidationError
 from simple_parsing import ArgumentParser, field
 from simple_parsing.helpers import flag
 
@@ -138,8 +140,14 @@ from senpai_agent.PROMPTS import (
     COMPACTION_SUMMARY_PROMPT,
     DELEGATED_RESULT_SUMMARY_PROMPT,
     RECOVERED_ACTION_PROMPT,
+    RESEARCH_RECOVERY_PROMPT,
     SUPERVISOR_ROLE_PROMPT,
     render_prompt,
+)
+from senpai_agent.research_state import (
+    MAX_RESEARCH_STATE_BYTES,
+    ResearchState,
+    research_state_path,
 )
 from senpai_agent.system_instructions import (
     SYSTEM_INSTRUCTIONS_FILE_ENV,
@@ -1851,8 +1859,45 @@ def compact_child_result(
     return f"{summary}\n\nFull report: {artifact}"
 
 
+def _reset_context(conversation: LocalConversation) -> None:
+    # OpenHands checks the raw prefix on resume and will not regenerate the
+    # system prompt if we leave it behind on the previous branch.
+    events = conversation.state.events
+    prefix = events[:INIT_STATE_PREFIX_SCAN_WINDOW]
+    root = next((e.id for e in prefix if isinstance(e, SystemPromptEvent)), None)
+    conversation.navigate_to(root)
+    print(
+        "OPENHANDS_CONTEXT_RESET "
+        f"conversation_id={conversation.id} preserved_events={len(events)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _with_research_notes(config: RunnerConfig, prompt: str) -> str:
+    if config.role != "advisor" or config.child:
+        return prompt
+    path = research_state_path(config.state_dir)
+    if not path.is_file():
+        return prompt
+    with path.open("rb") as handle:
+        data = handle.read(MAX_RESEARCH_STATE_BYTES + 1)
+    if len(data) > MAX_RESEARCH_STATE_BYTES:
+        print("Skipping oversized advisor research state", file=sys.stderr)
+        return prompt
+    try:
+        state = ResearchState.model_validate_json(data)
+    except ValidationError:
+        print("Skipping invalid advisor research state", file=sys.stderr)
+        return prompt
+    notes = state.model_dump_json()
+    if notes in prompt:
+        return prompt
+    return prompt + "\n\n" + render_prompt(RESEARCH_RECOVERY_PROMPT, NOTES=notes)
+
+
 def _activate_inbox_turn(
-    conversation: object,
+    conversation: LocalConversation,
     inbox: PersistentInbox,
     turn_id: str,
 ) -> InboxTurn:
@@ -1865,16 +1910,8 @@ def _activate_inbox_turn(
         recovery_started = any(
             message.sender in active_senders for message in turn.messages
         )
-        if active_branch and not recovery_started:
-            preserved_events = len(conversation.state.events)
-            conversation.navigate_to(None)
-            print(
-                "OPENHANDS_CONTEXT_RESET "
-                f"conversation_id={turn.conversation_id} "
-                f"preserved_events={preserved_events}",
-                file=sys.stderr,
-                flush=True,
-            )
+        if not recovery_started:
+            _reset_context(conversation)
         inbox.record_context_reset(turn_id)
     return deliver_turn_messages(conversation, inbox, turn_id)
 
@@ -2000,6 +2037,7 @@ def run_openhands[ResponseT: BaseModel](
     inference_heartbeat = None
     cleanup_error: BaseException | None = None
     active_inbox_turn_id = inbox_turn_id
+    turn: InboxTurn | None = None
     try:
         configure_exa_credentials(config.exa_api_key)
         if config.exa_api_key is not None:
@@ -2023,6 +2061,18 @@ def run_openhands[ResponseT: BaseModel](
             timeout_seconds=config.llm_timeout_seconds,
         )
 
+        def advisor_response_key() -> str | None:
+            if (
+                config.role != "advisor"
+                or not llm.responses_use_previous_response_id
+                or conversation is None
+                or turn is None
+            ):
+                return None
+            previous = conversation.get_llm_call_context().previous_response_id
+            # Only bound a first request if it is already a recovery attempt.
+            return previous or ("fresh-recovery" if turn.recovery_of else None)
+
         @contextmanager
         def model_request() -> Iterator[None]:
             trace.get_current_span().set_attributes(model_trace_attributes())
@@ -2031,6 +2081,8 @@ def run_openhands[ResponseT: BaseModel](
                 with inference_heartbeat.request():
                     yield
             except Exception as error:
+                if key := advisor_response_key():
+                    setattr(error, "_senpai_response_key", key)
                 retried = (
                     *getattr(error, "_senpai_retried_provider_errors", ()),
                     *retried_provider_errors.get(),
@@ -2159,20 +2211,13 @@ def run_openhands[ResponseT: BaseModel](
             if reset_context:
                 recovery = inbox.recover_turn(
                     active_inbox_turn_id,
-                    recovery_prompt or prompt,
+                    _with_research_notes(config, recovery_prompt or prompt),
                     max_generations=config.inbox_max_recovery_generations,
                 )
                 active_inbox_turn_id = recovery.turn_id
         elif reset_context:
-            preserved_events = len(conversation.state.events)
-            conversation.navigate_to(None)
-            print(
-                "OPENHANDS_CONTEXT_RESET "
-                f"conversation_id={config.conversation_id} "
-                f"preserved_events={preserved_events}",
-                file=sys.stderr,
-                flush=True,
-            )
+            _reset_context(conversation)
+            prompt = _with_research_notes(config, prompt)
         inference_required = True
         if inbox is None or active_inbox_turn_id is None:
             conversation.send_message(prompt)
@@ -2197,11 +2242,12 @@ def run_openhands[ResponseT: BaseModel](
                 if inbox.terminal_recovery_due(
                     active_inbox_turn_id,
                     max_attempts=config.inbox_max_stalled_attempts,
+                    response_key=advisor_response_key(),
                 ):
                     stalled_turn_id = active_inbox_turn_id
                     recovery = inbox.recover_turn(
                         stalled_turn_id,
-                        recovery_prompt or prompt,
+                        _with_research_notes(config, recovery_prompt or prompt),
                         max_generations=config.inbox_max_recovery_generations,
                     )
                     active_inbox_turn_id = recovery.turn_id
@@ -2213,7 +2259,7 @@ def run_openhands[ResponseT: BaseModel](
                         file=sys.stderr,
                         flush=True,
                     )
-                    recovery_turn = _activate_inbox_turn(
+                    turn = _activate_inbox_turn(
                         conversation,
                         inbox,
                         active_inbox_turn_id,
@@ -2221,8 +2267,7 @@ def run_openhands[ResponseT: BaseModel](
                     inbox.record_progress(
                         active_inbox_turn_id,
                         _latest_completed_tool_event_id(
-                            conversation,
-                            recovery_turn,
+                            conversation, turn,
                         ),
                     )
                 inbox.record_inference_attempt(active_inbox_turn_id)

@@ -14,6 +14,7 @@ from openhands.sdk.event import (
     InterruptEvent,
     MessageEvent,
     ObservationEvent,
+    SystemPromptEvent,
 )
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.llm.exceptions import LLMServiceUnavailableError
@@ -38,6 +39,12 @@ from senpai_agent.openhands_runner import (
     main,
     reject_recovered_actions,
     run_openhands,
+)
+from senpai_agent.research_state import (
+    MAX_RESEARCH_STATE_BYTES,
+    ResearchStateContent,
+    research_state_path,
+    save_research_state,
 )
 from openhands_support import (
     PLUGIN_DIR,
@@ -829,6 +836,106 @@ def test_timeout_and_error_artifacts_do_not_renew_the_stalled_attempt_budget(
 
     assert navigations == [None]
     assert inbox.turn(turn.turn_id).superseded_by is not None
+
+
+def test_stalled_advisor_recovers_instructions_and_notes_without_the_old_response(
+    tmp_path, monkeypatch,
+):
+    """Inspect the SDK branch and response link used by the next model request."""
+    config = runtime_config(
+        tmp_path,
+        model="openai/gpt-6.3-astra",
+        api_key_env="OPENAI_API_KEY",
+        inbox_max_stalled_attempts=1,
+    )
+    inbox = PersistentInbox(tmp_path / "inbox.sqlite3")
+    inbox.enqueue(config.conversation_id, "issue:1", "Release the hold.")
+    turn = inbox.next_turn(config.conversation_id, "continue")
+    requests = []
+
+    class InspectConversation(runner.LocalConversation):
+        def __init__(self, agent, plugins, **kwargs):
+            super().__init__(agent=agent.model_copy(update={"tools": []}), **kwargs)
+
+        async def arun(self):
+            with self.state:
+                requests.append((
+                    list(self.state.view.events),
+                    self.get_llm_call_context().previous_response_id,
+                ))
+                if len(requests) == 1:
+                    self.state.append_event(MessageEvent(
+                        source="agent",
+                        llm_message=Message(
+                            role="assistant", content=[TextContent(text="Earlier reply")],
+                        ),
+                        llm_response_id="resp_old",
+                    ))
+                if len(requests) == 3:
+                    assert any(
+                        getattr(event, "llm_response_id", None) == "resp_old"
+                        for event in self.state.events
+                    )
+                self.state.execution_status = (
+                    ConversationExecutionStatus.PAUSED if len(requests) == 2
+                    else ConversationExecutionStatus.FINISHED
+                )
+
+    monkeypatch.setattr(runner, "LocalConversation", InspectConversation)
+    isolate_agent_discovery(monkeypatch, runner)
+    assert run_openhands("initial instructions", config) == 0
+    turns = OpenHandsTurnRunner(config, full_prompt="Check the latest review.")
+    for expected in (1, 0):
+        save_research_state(
+            research_state_path(config.state_dir),
+            ResearchStateContent(recent_decisions=[f"snapshot-{expected}"]),
+        )
+        assert turns.run(
+            turn.prompt.body,
+            conversation_id=config.conversation_id,
+            event_keys=frozenset(turn.event_keys),
+            inbox=inbox,
+            inbox_turn_id=turn.turn_id,
+        ).exit_code == expected
+
+    prior, previous_id = requests[1]
+    active, fresh_id = requests[2]
+    assert previous_id == "resp_old" and fresh_id is None
+    assert isinstance(active[0], SystemPromptEvent)
+    assert active[0].id == prior[0].id
+    assert config.instructions.prompt in active[0].dynamic_context.text
+    prompt, event = [e.llm_message.content[0].text for e in active[1:]]
+    assert "Check the latest review." in prompt
+    assert prompt.count("snapshot-0") == 1 and "snapshot-1" not in prompt
+    assert strip_delivery_stamp(event) == "Release the hold."
+    assert inbox.latest_turn(turn.turn_id).state is DeliveryState.PROCESSED
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [b"invalid", b"\xff", b"x" * (MAX_RESEARCH_STATE_BYTES + 1)],
+    ids=["malformed", "non-utf8", "oversized"],
+)
+def test_unusable_advisor_notes_do_not_block_or_enter_recovery(
+    tmp_path, monkeypatch, invalid,
+):
+    config = runtime_config(tmp_path)
+    config.state_dir.mkdir()
+    research_state_path(config.state_dir).write_bytes(invalid)
+    sent = []
+
+    class InspectConversation(runner.LocalConversation):
+        def send_message(self, prompt):
+            sent.append(prompt)
+
+        async def arun(self):
+            with self.state:
+                self.state.execution_status = ConversationExecutionStatus.FINISHED
+
+    monkeypatch.setattr(runner, "LocalConversation", InspectConversation)
+    isolate_agent_discovery(monkeypatch, runner)
+    assert run_openhands("recover", config, reset_context=True) == 0
+    assert sent == ["recover"]
 
 
 def test_context_reset_preserves_old_branch_and_requeues_once(tmp_path, monkeypatch):

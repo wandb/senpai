@@ -309,8 +309,16 @@ deadline uses the controller's transient-provider cooldown but does not refund
 those counters. Retry-After guidance observed during that request survives
 cancellation as an absolute expiry. Cooldown uses the remaining provider delay.
 Completed requests do not carry their retry guidance into later requests.
-Ordinary transient provider errors retain their existing refund behavior. A
-supervisor termination also leaves the counters intact. Retries and restarts
+Ordinary transient provider errors retain their existing refund behavior.
+The advisor separately counts exhausted HTTP 500 and 503 cycles for a single
+stored response on a turn. A different response or human steering starts a
+new count. A rate limit leaves the count unchanged. After the configured
+stall limit and cooldown, the next attempt starts a fresh branch with the
+original system instructions, the latest valid saved advisor notes and the
+pending messages. The original history stays on disk. The same limit applies
+to the first request on that recovery branch. Exhausting the recovery budget
+quarantines the turn. This does not change routine compaction.
+A supervisor termination also leaves the counters intact. Retries and restarts
 therefore retain the existing no-progress and recovery limits. Resume first
 reconciles a persisted final response and rejects unmatched tool actions; it
 does not automatically replay those actions.
