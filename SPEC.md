@@ -1,6 +1,7 @@
 # Senpai OpenHands runtime contract
 
-Status: implemented on the OpenHands rewrite branch.
+Status: implemented on the OpenHands rewrite branch. [SPEC-CORE.md](SPEC-CORE.md)
+holds the agreed design for the small core that will replace this runtime.
 
 ## Objective
 
