@@ -202,6 +202,12 @@ class PersistentInbox:
             CREATE INDEX IF NOT EXISTS inbox_turns_by_conversation
             ON inbox_turns(conversation_id, acknowledged, superseded_by, created_at);
 
+            CREATE TABLE IF NOT EXISTS response_stalls (
+                turn_id TEXT PRIMARY KEY REFERENCES inbox_turns(turn_id),
+                response_key TEXT NOT NULL,
+                failures INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS provider_cooldown (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 failure_count INTEGER NOT NULL,
@@ -494,6 +500,9 @@ class PersistentInbox:
                         WHERE turn_id = ?
                         """,
                         (turn_id,),
+                    )
+                    database.execute(
+                        "DELETE FROM response_stalls WHERE turn_id = ?", (turn_id,)
                     )
                     reopened = quarantined_turn
                 self._refresh_turn_state(database, turn_id)
@@ -980,11 +989,24 @@ class PersistentInbox:
         retry_at: float,
         *,
         refund_inference_attempt: bool = True,
+        response_key: str | None = None,
     ) -> ProviderCooldown:
         with self._transaction() as database:
             turn = self._latest_turn(database, turn_id)
             if turn.state is not DeliveryState.DELIVERED:
                 raise ValueError("only a delivered turn can wait for its provider")
+            if response_key is not None:
+                database.execute(
+                    """
+                    INSERT INTO response_stalls (turn_id, response_key, failures)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(turn_id) DO UPDATE SET
+                        failures = CASE WHEN response_key = excluded.response_key
+                                        THEN failures + 1 ELSE 1 END,
+                        response_key = excluded.response_key
+                    """,
+                    (turn.turn_id, response_key),
+                )
             if refund_inference_attempt:
                 database.execute(
                     """
@@ -1051,6 +1073,7 @@ class PersistentInbox:
         turn_id: str,
         *,
         max_attempts: int,
+        response_key: str | None = None,
     ) -> bool:
         """Return whether one unresolved delivered turn has exhausted its budget."""
 
@@ -1064,11 +1087,15 @@ class PersistentInbox:
                     superseded_by,
                     stalled_attempts,
                     inference_attempts,
-                    quarantine_reason
+                    quarantine_reason,
+                    COALESCE(response_stalls.failures, 0) AS response_failures
                 FROM inbox_turns
-                WHERE turn_id = ?
+                LEFT JOIN response_stalls
+                    ON response_stalls.turn_id = inbox_turns.turn_id
+                    AND response_stalls.response_key = ?
+                WHERE inbox_turns.turn_id = ?
                 """,
-                (turn_id,),
+                (response_key, turn_id),
             ).fetchone()
         if row is None:
             raise KeyError(f"unknown inbox turn {turn_id}")
@@ -1079,7 +1106,8 @@ class PersistentInbox:
         ):
             return False
         return (
-            int(row["stalled_attempts"]) >= max_attempts
+            int(row["response_failures"]) >= max_attempts
+            or int(row["stalled_attempts"]) >= max_attempts
             or int(row["inference_attempts"])
             >= MAX_INFERENCE_ATTEMPTS_PER_TURN
         )

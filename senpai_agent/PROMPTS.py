@@ -13,11 +13,17 @@ from collections.abc import Mapping
 
 CONTEXT_RECOVERY_PROMPT = """# Conversation context recovery
 
-The previous model-visible conversation branch exhausted or corrupted its context. Its complete raw trace and workspace are preserved, but the active model context was reset. Inspect preserved state as needed, and verify any interrupted action before relying on it.
+The previous conversation branch could not continue. Its complete raw trace and workspace are preserved. You have a fresh context. Check the result of each interrupted action before you repeat it.
 
 # Current actionable state
 
 {{CURRENT_PROMPT}}"""
+
+RESEARCH_RECOVERY_PROMPT = """# Saved advisor notes
+
+These notes are historical. Check them against current instructions and verify the latest research state before acting.
+
+{{NOTES}}"""
 
 INITIAL_CONTROLLER_PROMPT = """{{FULL_PROMPT}}
 

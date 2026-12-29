@@ -93,6 +93,7 @@ class ProviderFailure:
     retryable: bool
     retry_after: float = 0
     refund_inference_attempt: bool = True
+    response_key: str | None = None
 
 
 class ConversationRecoveryExhausted(RuntimeError):
@@ -135,15 +136,28 @@ def _is_context_history_failure(error: Exception) -> bool:
     )
 
 
-def _exception_chain(error: BaseException) -> Iterator[BaseException]:
+def _exception_chain(
+    error: BaseException, *, include_retries: bool = True,
+) -> Iterator[BaseException]:
     pending = [error]
     while pending:
         current = pending.pop()
         yield current
-        pending.extend(getattr(current, "_senpai_retried_provider_errors", ()))
+        if include_retries:
+            pending.extend(getattr(current, "_senpai_retried_provider_errors", ()))
         linked = getattr(current, "original_exception", None) or current.__cause__
         if isinstance(linked, BaseException):
             pending.append(linked)
+
+
+def _stalled_response_key(error: Exception) -> str | None:
+    # Only the final HTTP status counts. Earlier retries still supply Retry-After.
+    key = None
+    for cause in _exception_chain(error, include_retries=False):
+        key = getattr(cause, "_senpai_response_key", key)
+        if status := getattr(cause, "status_code", None):
+            return key if status in (500, 503) else None
+    return None
 
 
 def _provider_failure(error: Exception, now: float) -> ProviderFailure | None:
@@ -170,6 +184,7 @@ def _provider_failure(error: Exception, now: float) -> ProviderFailure | None:
         return None
     if kinds & {FailureKind.RATE_LIMIT, FailureKind.TRANSIENT}:
         return ProviderFailure(
+            response_key=_stalled_response_key(error),
             retryable=True,
             retry_after=max(retry_after_seconds(current, now) for current in chain),
         )
@@ -609,6 +624,7 @@ class Controller:
                             turn.turn_id,
                             now + delay,
                             refund_inference_attempt=provider_failure.refund_inference_attempt,
+                            response_key=provider_failure.response_key,
                         )
                         print(
                             "SENPAI_PROVIDER_COOLDOWN "
